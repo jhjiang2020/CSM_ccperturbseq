@@ -16,6 +16,16 @@
 
 set -euo pipefail
 
+# CSM_RRNA_SAMPLE_WELLS was retired with the Parse barcode path: sample wells
+# now come only from the config. Refuse a stale export rather than ignore it.
+if [[ -n "${CSM_RRNA_SAMPLE_WELLS+x}" ]]; then
+    echo "ERROR: CSM_RRNA_SAMPLE_WELLS is no longer read. Sample wells come from" \
+        "barcode_layout.samples (or the legacy splitpipe.sample_wells) of" \
+        "CSM_RRNA_CONFIG (${CSM_RRNA_CONFIG:-config.yaml}); set them there and" \
+        "unset CSM_RRNA_SAMPLE_WELLS." >&2
+    exit 2
+fi
+
 # Unified optional uger: settings; CSM_RESOURCE_CONFIG can select another YAML.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/uger_common.sh"
 
@@ -29,7 +39,9 @@ AUDIT_ROOT="${CSM_RRNA_AUDIT_ROOT:-${PROJECT_DIR}/output/pilot_4_sublib_audit/rr
 REFERENCE_DIR="${CSM_RRNA_REFERENCE_DIR:-${PROJECT_DIR}/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/reference}"
 SCRATCH_ROOT="${CSM_RRNA_SCRATCH_ROOT:-/broad/hptmp/jj/${PROJECT}_rrna}"
 FASTQ_MANIFEST="${CSM_RRNA_FASTQ_MANIFEST:-}"
-SAMPLE_WELLS="${CSM_RRNA_SAMPLE_WELLS:-A1-H12}"
+# Barcode whitelists, read structure and sample wells come from the barcode
+# layout of CONFIG (barcode_layout block, or the legacy splitpipe.kit,
+# splitpipe.chemistry and splitpipe.sample_wells keys); no Parse install is read.
 EXPECTED_R1_LENGTH="${CSM_RRNA_EXPECTED_R1_LENGTH:-54}"
 EXPECTED_R2_LENGTH="${CSM_RRNA_EXPECTED_R2_LENGTH:-61}"
 MINIMUM_R1_LENGTH="${CSM_RRNA_MINIMUM_R1_LENGTH:-45}"
@@ -184,30 +196,21 @@ run_stage() {
                 tests.test_barcode_rejection_qc \
                 tests.test_external_rrna_audit \
                 tests.test_gex_demux_qc \
+                tests.test_rrna_barcode_diagnostic \
                 tests.test_rrna_calibration_window
             python - "${CONFIG}" "${AUDIT_ROOT}/code_validation.json" \
-                "${LIBRARY}" "${SAMPLE_WELLS}" <<'PY'
+                "${LIBRARY}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-import yaml
+import scripts.barcode_rejection_qc as barcode_qc
 
-from scripts.barcode_contract import expand_well_range, load_runtime_kit_contract
-from scripts.barcode_rejection_qc import setup_runtime
-
-config_path, destination, library, well_range = sys.argv[1:]
-with open(config_path) as handle:
-    config = yaml.safe_load(handle)
-bcinfo, _kits, kit, chemistry, amplicon = setup_runtime(config)
-contract = load_runtime_kit_contract(
-    bcinfo,
-    library=library,
-    kit=kit,
-    chemistry=chemistry,
-    amplicon_sequence=amplicon,
-    sample_wells=expand_well_range(well_range),
-)
+config_path, destination, library = sys.argv[1:]
+config = barcode_qc.load_audit_config(Path(config_path))
+layout = barcode_qc.config_layout(config, config_path, library)
+kit, chemistry = barcode_qc.layout_labels(config, config_path, layout)
+contract = barcode_qc.audit_whitelist(layout, kit=kit, chemistry=chemistry)
 counts = {
     str(round_number): int(
         (contract.barcode_table["bc_round"] == round_number).sum()
@@ -219,7 +222,7 @@ payload = {
     "library": library,
     "kit": kit,
     "chemistry": chemistry,
-    "sample_well_range": well_range,
+    "sample_well_range": barcode_qc.legacy_sample_well_spec(config, config_path),
     "physical_sample_wells": len(contract.sample_wells),
     "allowed_bc1_winds": len(contract.allowed_bc1_winds),
     "round_sequence_counts": counts,
@@ -264,8 +267,7 @@ PY
                 --library "${LIBRARY}" \
                 --fastq-manifest "${FASTQ_MANIFEST}" \
                 --expected-records-manifest "${AUDIT_ROOT}/fastq_summary.json" \
-                --barcode-contract-mode runtime-kit \
-                --sample-wells "${SAMPLE_WELLS}" \
+                --barcode-contract-mode config \
                 --reference-dir "${REFERENCE_DIR}" \
                 --output-dir "${AUDIT_ROOT}" \
                 --direct-output \
@@ -313,7 +315,7 @@ uger_init() {
 
 common_qsub_vars() {
     printf '%s' \
-        "CSM_PROJECT_DIR=${PROJECT_DIR},CSM_RESOURCE_CONFIG=${CSM_RESOURCE_CONFIG:-},CSM_RRNA_PROFILE=${PROFILE},CSM_RRNA_CONFIG=${CONFIG},CSM_RRNA_PROJECT=${PROJECT},CSM_RRNA_LIBRARY=${LIBRARY},CSM_RRNA_AUDIT_ROOT=${AUDIT_ROOT},CSM_RRNA_REFERENCE_DIR=${REFERENCE_DIR},CSM_RRNA_SCRATCH_ROOT=${SCRATCH_ROOT},CSM_RRNA_FASTQ_MANIFEST=${FASTQ_MANIFEST},CSM_RRNA_SAMPLE_WELLS=${SAMPLE_WELLS},CSM_RRNA_EXPECTED_R1_LENGTH=${EXPECTED_R1_LENGTH},CSM_RRNA_EXPECTED_R2_LENGTH=${EXPECTED_R2_LENGTH},CSM_RRNA_MINIMUM_R1_LENGTH=${MINIMUM_R1_LENGTH},CSM_RRNA_R2_MODE=${R2_RRNA_MODE},CSM_RRNA_OVERLAP_MODE=${OVERLAP_MODE},CSM_RRNA_VALID_R2_MODULUS=${VALID_R2_MODULUS},CSM_RRNA_QUALITY_MODULUS=${QUALITY_MODULUS},CSM_RRNA_RECONCILIATION_MODULUS=${RECONCILIATION_MODULUS},CSM_RRNA_OVERLAP_MODULUS=${OVERLAP_MODULUS},CSM_RRNA_CALIBRATION_START=${CALIBRATION_START},CSM_RRNA_CALIBRATION_END=${CALIBRATION_END},CSM_RRNA_EXPECTED_KIT=${EXPECTED_KIT},CSM_RRNA_EXPECTED_SAMPLE_WELLS=${EXPECTED_SAMPLE_WELLS},CSM_RRNA_FINALIZE_TITLE_MODE=${FINALIZE_TITLE_MODE},CSM_RRNA_LOG_DIR=${LOG_DIR}"
+        "CSM_PROJECT_DIR=${PROJECT_DIR},CSM_RESOURCE_CONFIG=${CSM_RESOURCE_CONFIG:-},CSM_RRNA_PROFILE=${PROFILE},CSM_RRNA_CONFIG=${CONFIG},CSM_RRNA_PROJECT=${PROJECT},CSM_RRNA_LIBRARY=${LIBRARY},CSM_RRNA_AUDIT_ROOT=${AUDIT_ROOT},CSM_RRNA_REFERENCE_DIR=${REFERENCE_DIR},CSM_RRNA_SCRATCH_ROOT=${SCRATCH_ROOT},CSM_RRNA_FASTQ_MANIFEST=${FASTQ_MANIFEST},CSM_RRNA_EXPECTED_R1_LENGTH=${EXPECTED_R1_LENGTH},CSM_RRNA_EXPECTED_R2_LENGTH=${EXPECTED_R2_LENGTH},CSM_RRNA_MINIMUM_R1_LENGTH=${MINIMUM_R1_LENGTH},CSM_RRNA_R2_MODE=${R2_RRNA_MODE},CSM_RRNA_OVERLAP_MODE=${OVERLAP_MODE},CSM_RRNA_VALID_R2_MODULUS=${VALID_R2_MODULUS},CSM_RRNA_QUALITY_MODULUS=${QUALITY_MODULUS},CSM_RRNA_RECONCILIATION_MODULUS=${RECONCILIATION_MODULUS},CSM_RRNA_OVERLAP_MODULUS=${OVERLAP_MODULUS},CSM_RRNA_CALIBRATION_START=${CALIBRATION_START},CSM_RRNA_CALIBRATION_END=${CALIBRATION_END},CSM_RRNA_EXPECTED_KIT=${EXPECTED_KIT},CSM_RRNA_EXPECTED_SAMPLE_WELLS=${EXPECTED_SAMPLE_WELLS},CSM_RRNA_FINALIZE_TITLE_MODE=${FINALIZE_TITLE_MODE},CSM_RRNA_LOG_DIR=${LOG_DIR}"
 }
 
 write_submission_manifest() {

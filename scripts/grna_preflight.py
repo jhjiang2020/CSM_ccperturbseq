@@ -1,10 +1,47 @@
-"""Bounded, exact-lookup diagnostics before production guide matching."""
+"""Bounded, exact-lookup diagnostics before production guide matching.
+
+When Step 2 has run the guide-layout checks (``scripts/guide_layout.py``; the
+record is ``layout_detection.guide_layout`` of the Step 2 statistics), the
+preflight prints their result and keeps only the rules they do not cover: the
+reference-content warnings (invalid or empty reference iBARs). The iBAR length,
+iBAR orientation, iBAR support and extraction-support warnings are then left to
+the guide-layout record, which measures them with Step 3's own matching.
+"""
 
 import csv
 import gzip
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import islice
+from pathlib import Path
+
+import yaml
+
+# Warnings of this preflight that the guide-layout checks cover (A10 iBAR length,
+# the reverse-complemented iBAR column candidate, A15 iBAR support, A11/A12).
+COVERED_BY_GUIDE_LAYOUT = frozenset({'ibar_length_mismatch', 'possible_reverse_complement',
+                                     'low_ibar_support', 'low_extraction_support'})
+# Record statuses that mean the guide-layout checks ran on the reads.
+GUIDE_LAYOUT_CHECKED = frozenset({'ok', 'warn', 'error', 'insufficient'})
+
+
+def step2_guide_layout(output_dir, library):
+    """The guide-layout record of ``library`` from Step 2's statistics, or None."""
+    folder = Path(output_dir) / 'grna_barcodes'
+    for name in (f'{library}_extraction_stats.yaml', 'all_extraction_stats.yaml'):
+        path = folder / name
+        if not path.is_file():
+            continue
+        try:
+            with path.open() as handle:
+                stats = yaml.safe_load(handle) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        entry = stats.get(library) if isinstance(stats, dict) else None
+        if isinstance(entry, dict):
+            record = (entry.get('layout_detection') or {}).get('guide_layout')
+            return record if isinstance(record, dict) else None
+    return None
 
 
 def preflight_options(matching_config):
@@ -53,21 +90,33 @@ def _fastq_sequences(paths):
 
 def check_ibar_reference(barcode_path, reference_pairs, config, extractor,
                          sample_reads=10_000, min_informative_reads=100,
-                         fastq_paths=None):
+                         fastq_paths=None, layout_record=None):
     """Compare both iBAR strands globally and conditional on an exact guide.
 
     No fuzzy reference search, reference correction, or production matching is
     performed. Multiple iBARs and shared guides are represented as sets. Counts
     are read-weighted; this is a warning heuristic, not a coupling estimator.
+    ``layout_record``: the guide-layout record of Step 2 (``step2_guide_layout``).
+    When it shows that the checks ran, its status is reported and the warnings
+    it covers (``COVERED_BY_GUIDE_LAYOUT``) are not raised here.
     """
     result = {'status': 'inconclusive', 'sample_limit': sample_reads,
               'min_informative_reads': min_informative_reads, 'warnings': [],
               'input_type': 'raw_fastq' if fastq_paths is not None else 'barcode_tsv'}
+    covered = frozenset()
+    if isinstance(layout_record, dict):
+        result['guide_layout'] = {key: layout_record.get(key) for key in
+                                  ('status', 'reason', 'overridden', 'loss', 'loss_U', 'loss_E', 'remedy')}
+        if layout_record.get('status') in GUIDE_LAYOUT_CHECKED:
+            covered = COVERED_BY_GUIDE_LAYOUT
+            result['rules_left_to_guide_layout'] = sorted(covered)
     if config['ibar_length'] == 0:
         result.update(status='skipped', reason='ibar_length=0')
         return result
 
     def warn(code, message):
+        if code in covered:
+            return
         result['warnings'].append({'code': code, 'message': message})
 
     global_ibars = set()
@@ -169,6 +218,14 @@ def check_ibar_reference(barcode_path, reference_pairs, config, extractor,
 
 
 def print_preflight(result, library):
+    layout = result.get('guide_layout')
+    if layout:
+        print(f"  Guide layout [{library}] (Step 2 checks A10-A15): {layout.get('status')}"
+              + (f" ({layout.get('reason')})" if layout.get('reason') else '')
+              + (f", overridden from {layout.get('overridden')} by auto_detect.on_mismatch: warn"
+                 if layout.get('overridden') else ''), flush=True)
+        for line in layout.get('remedy') or []:
+            print(f"    {line}", flush=True)
     print(f"  iBAR preflight [{library}]: {result['status']}", flush=True)
     if 'counts' in result:
         c = result['counts']

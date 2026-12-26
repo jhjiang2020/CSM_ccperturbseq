@@ -152,11 +152,13 @@ libraries:
     sample_name: SampleA
 ```
 
-The GEX worker finds `*<gex_prefix>*_R1_*fastq.gz` and corresponding R2 files.
-Use an unambiguous prefix and matching lane names; inspect the resolved list in
-the Step 1a log. Do not assume explicit-pair settings supported by QC utilities
-also override this production shell discovery. All library ordering must stay
-fixed from Step 1b through Step 5.
+Step 1a finds the R1 files whose names contain `gex_prefix` as a whole token
+(literal text, not a glob) and their R2 mates; Step 2 does the same with
+`grna_prefix`. Use an unambiguous prefix and matching lane names; inspect the
+resolved list in the Step 1a log, or list the pairs under
+`libraries[].gex_fastqs` / `grna_fastqs`. Leave `grna_prefix` out for a
+sublibrary without a guide library ([configuration](CONFIGURATION.md)). All
+library ordering must stay fixed from Step 1b through Step 5.
 
 ## 4. Prepare the guide reference and check its orientation
 
@@ -192,6 +194,16 @@ python scripts/03_match_grna_ibar.py --config "${CONFIG}" \
 
 Review orientation/length warnings before a large run. The check diagnoses the
 reference; it does not repair it. [Details](SCALABILITY_AND_PREFLIGHT.md).
+
+The pipeline itself checks the guide layout before it processes guide reads:
+Step 1a compares `grna_structure` with the reference (lengths, single or dual
+mode; an error stops it), and Step 2 runs Step 3's own matching on a sample of
+guide reads with the configured layout and with the alternatives the reads
+suggest. It stops when a measured layout at least doubles the usable and the
+exactly matching reads, warns from a 1 % loss, and prints the measured layout
+to apply ([guide-layout checks](AUTO_DETECTION.md#a10-a15--guide-layout-step-2-only)).
+Once Step 2 has run, the preflight prints that result and keeps only the rules
+it does not cover.
 
 ## 5. Select the GEX backend, assignment and UMI policy
 
@@ -272,8 +284,7 @@ cores unless capped by `count_threads`; `splitpipe.threads` is a legacy field,
 not the current Step 1a scheduler control.
 
 For another scheduler, use the [portable worker recipe](RUNNING.md#another-scheduler-or-an-existing-linux-allocation).
-Do not use the deprecated `scripts/01_run_gex_splitpipe.sh` as a local runner:
-it delegates to the UGER launcher.
+The deprecated `01_run_gex_splitpipe.sh` entry point was removed in v3; native Step 1a is `scripts/run_gex_step1a.py` (see [migrating to v3](MIGRATING_TO_V3.md)).
 
 ## 8. Check the result
 

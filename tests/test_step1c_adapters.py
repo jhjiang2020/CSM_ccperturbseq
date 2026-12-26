@@ -164,6 +164,19 @@ class Step1cAdapterTests(unittest.TestCase):
             self.assertEqual(stats["dropped_guide_distance"], 1)
             self.assertEqual(stats["dropped_unresolved_ibar"], 1)
             self.assertEqual(stats["dropped_ibar_decoupled"], 1)
+            # Written through grna_io.deterministic_gzip_text: no file name,
+            # modification time 0, no temporary file left behind.
+            header = Path(strict).read_bytes()[:10]
+            self.assertEqual(header[:2], b"\x1f\x8b")
+            self.assertEqual(header[3] & 0x08, 0)
+            self.assertEqual(header[4:8], b"\x00\x00\x00\x00")
+            self.assertEqual(sorted(p.name for p in root.iterdir()),
+                             ["C2_grna_matches.tsv.gz", "C2_grna_matches_unfiltered.tsv.gz"])
+            # The same input gives the same bytes.
+            first = Path(strict).read_bytes()
+            raw.replace(match)
+            again, _raw, _stats = step1c.install_strict_match_product(match, config, "C2")
+            self.assertEqual(Path(again).read_bytes(), first)
 
     def test_dual_short_r1_emits_ibar_warning(self):
         with tempfile.TemporaryDirectory() as tmp:

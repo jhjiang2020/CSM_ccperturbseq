@@ -3,6 +3,17 @@
 
 The audit reads deterministic R2 windows and writes aggregate counts only.
 It never persists read identifiers, sequences, or complete cell barcodes.
+
+Barcode whitelists, read structure and the Round-1 namespace come from the
+native barcode layout (``scripts/barcode_layout.py``): the "Step1a" whitelist
+is the layout GEX Step 1a was made with (``barcode_contract.load_layout_contract``,
+native or Parse-made process directory), the "Step2_runtime" whitelist the
+layout of the config (``barcode_layout.load_layout``), which is what gRNA
+Step 2 decodes with. No Parse module or Parse barcode directory is read.
+
+The module also holds the layout helpers shared by the other barcode QC
+scripts (``AuditWhitelist``, ``audit_whitelist``, ``layout_amplicon``,
+``config_layout``, ``layout_labels``).
 """
 
 from __future__ import annotations
@@ -12,8 +23,8 @@ import gzip
 import json
 import math
 import os
-import sys
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -21,23 +32,37 @@ import numpy as np
 import pandas as pd
 import yaml
 
+# Sibling imports (DESIGN.md section 14, rule 10): the package name first, the
+# bare name only when the sibling itself is what is missing.
 try:
-    from scripts.barcode_contract import (
-        BarcodeContract,
-        enforce_bc1_namespace,
-        load_step1a_contract,
-        runtime_barcode_table,
-        validate_step2_contract,
-    )
+    import scripts.barcode_contract as barcode_contract
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_contract"):
+        raise
+    import barcode_contract
+try:
+    import scripts.barcode_layout as barcode_layout
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_layout"):
+        raise
+    import barcode_layout
+try:
+    import scripts.pipeline_config as pipeline_config
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.pipeline_config"):
+        raise
+    import pipeline_config
+try:
+    import scripts.fastq_inputs as fastq_inputs
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.fastq_inputs"):
+        raise
+    import fastq_inputs
+try:
     from scripts.qc_gex_grna_contamination import PilotBarcodeCorrector
-except ImportError:
-    from barcode_contract import (
-        BarcodeContract,
-        enforce_bc1_namespace,
-        load_step1a_contract,
-        runtime_barcode_table,
-        validate_step2_contract,
-    )
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.qc_gex_grna_contamination"):
+        raise
     from qc_gex_grna_contamination import PilotBarcodeCorrector
 
 
@@ -96,37 +121,173 @@ def resolve_output_dir(config_path: Path, cfg: Mapping, override: str | None) ->
     raise FileNotFoundError("Cannot resolve pipeline output directory")
 
 
-def setup_runtime(cfg: Mapping):
-    splitpipe_dir = str(cfg["paths"]["splitpipe_dir"])
-    if splitpipe_dir not in sys.path:
-        sys.path.insert(0, splitpipe_dir)
-    from splitpipe import kits
-    from splitpipe.bcinfo import BCInfo
+@dataclass(frozen=True)
+class AuditWhitelist:
+    """The barcode whitelist of one layout, in the form the QC replica decoder uses.
 
-    chemistry = kits.parse_chemistry(cfg["splitpipe"]["chemistry"])
-    kit = str(cfg["splitpipe"]["kit"])
-    barcode_rounds = kits.kit_bc_set_list(kit, chemistry, as_tup=True)
-    amplicon = kits.get_chem_amp_seq(chemistry)
-    barcode_root = os.path.join(splitpipe_dir, "splitpipe", "barcodes")
-    return (
-        BCInfo(barcode_rounds, path=barcode_root, amp_seq=amplicon),
-        kits,
-        kit,
-        int(chemistry),
-        str(amplicon),
+    ``barcode_table`` has the columns of ``barcode_contract.contract_table``
+    (``bc_round, sequence, bci, wind, well``) plus ``stype``, one row per
+    barcode of the decoding whitelist (``RoundWhitelist.by_sequence``).
+    ``amplicon_sequence`` spells the read structure in Parse's amplicon
+    notation (``N`` UMI, ``1``/``2``/``3`` barcode rounds, linker sequences),
+    which ``PilotBarcodeCorrector`` slices. ``barcode_spans`` is
+    ``(umi, bc1, bc2, bc3)`` as 0-based half-open spans on the barcode read.
+    ``sample_wells`` are the Round-1 well labels of the samples;
+    ``allowed_bc1_winds`` the Round-1 well indices whose reads are kept
+    (sample wells plus declared excluded wells, ``layout.kept_round1_winds()``),
+    as integers. ``artifact_sha256`` is the layout's ``whitelist_identity``.
+    ``kit`` and ``chemistry`` are labels from :func:`layout_labels`.
+    """
+
+    library: str
+    kit: str
+    chemistry: object
+    barcode_table: pd.DataFrame
+    sample_wells: tuple[str, ...]
+    allowed_bc1_winds: frozenset[int]
+    amplicon_sequence: str
+    barcode_spans: tuple[tuple[int, int], ...]
+    artifact_sha256: str
+
+
+def layout_amplicon(layout) -> str:
+    """The read structure of ``layout`` in Parse's amplicon notation.
+
+    ``N`` marks the UMI, ``1``/``2``/``3`` the barcode rounds, linkers carry
+    their sequence and any other position is ``.``. For the ``v3`` and ``v2``
+    presets this is the amplicon Parse 1.6.4 defines for chemistry 3 and 1/2.
+    """
+    structure = layout.read_structure
+    symbols = ["."] * int(structure.length)
+    start, end = structure.umi
+    symbols[start:end] = "N" * (end - start)
+    for rnd in (1, 2, 3):
+        start, end = structure.rounds[rnd]
+        symbols[start:end] = str(rnd) * (end - start)
+    for linker in structure.linkers:
+        start, end = linker.span
+        symbols[start:end] = linker.sequence
+    return "".join(symbols)
+
+
+def layout_spans(layout) -> tuple[tuple[int, int], ...]:
+    """``(umi, bc1, bc2, bc3)`` spans of the barcode read."""
+    structure = layout.read_structure
+    return (tuple(structure.umi),) + tuple(
+        tuple(structure.rounds[rnd]) for rnd in (1, 2, 3)
     )
 
 
-def resolve_r2_paths(cfg: Mapping, library: str, arm: str) -> list[Path]:
-    entry = next(
-        item for item in cfg["libraries"] if item["sublibrary_name"] == library
+def layout_labels(cfg: Mapping, config_path=None, layout=None) -> tuple[str, object]:
+    """``(kit, chemistry)`` labels for reports of a config.
+
+    A legacy config (``splitpipe.kit``/``chemistry``/``sample_wells``) gives its
+    normalised kit name and chemistry number, as the Parse-era products did. A
+    ``barcode_layout`` config has no kit: the labels are ``"barcode_layout"``
+    and the read-structure name.
+    """
+    translated = pipeline_config.translate_legacy(cfg, config_path)
+    legacy = translated[pipeline_config.TRANSLATION_KEY]["layout"]
+    if legacy is not None:
+        return str(legacy["kit"]), int(legacy["chemistry"])
+    name = layout.read_structure.name if layout is not None else None
+    return "barcode_layout", name
+
+
+def legacy_sample_well_spec(cfg: Mapping, config_path=None, library: str | None = None) -> str | None:
+    """Sample wells of a legacy config as reports should print them, else ``None``.
+
+    The raw ``splitpipe.sample_wells`` text (``'A1-B12'``) when it is what the
+    library samples. A library whose ``excluded_round1_wells`` remove wells
+    from that range (DESIGN.md section 18.1) samples the translated explicit
+    well list instead (``'A2,A3,...,B12'``), which is returned. ``library``
+    names the library (its ``sublibrary_name``); without it the answer is the
+    one every library of the config shares, and ``None`` when the libraries
+    differ, since no single text would describe them all. ``None`` for a
+    ``barcode_layout`` config.
+    """
+    translated = pipeline_config.translate_legacy(cfg, config_path)
+    legacy = translated[pipeline_config.TRANSLATION_KEY]["layout"]
+    if legacy is None:
+        return None
+    raw = str(legacy["sample_wells"])
+    full = ",".join(
+        well if plate == 1 else f"p{plate}.{well}"
+        for plate, well in barcode_layout.parse_legacy_wells(raw)
     )
-    prefix = entry["gex_prefix"] if arm == "GEX" else entry["grna_prefix"]
-    root = Path(str(cfg["paths"]["fastq_dir"]))
-    paths = sorted(root.glob(f"*{prefix}*_R2_*.fastq.gz"))
-    if not paths:
-        raise FileNotFoundError(f"{library} {arm}: no R2 FASTQs for {prefix}")
-    return paths
+    specs = {}
+    for entry in translated.get("libraries") or []:
+        (own,) = entry["samples"].values()
+        specs[str(entry.get("sublibrary_name"))] = raw if str(own) == full else str(own)
+    if library is not None:
+        if str(library) not in specs:
+            raise KeyError(f"library {library!r} is not in the config's libraries")
+        return specs[str(library)]
+    distinct = set(specs.values())
+    if not distinct:
+        return raw
+    return distinct.pop() if len(distinct) == 1 else None
+
+
+def audit_whitelist(layout, *, kit: str = "", chemistry: object = None) -> AuditWhitelist:
+    """Build the :class:`AuditWhitelist` of a ``barcode_layout.BarcodeLayout``."""
+    table = barcode_contract.contract_table(layout)
+    stypes = {
+        (rnd, sequence): row.stype
+        for rnd in (1, 2, 3)
+        for sequence, row in layout.rounds[rnd].by_sequence.items()
+    }
+    table["stype"] = pd.Series(
+        [stypes[(rnd, seq)] for rnd, seq in zip(table["bc_round"], table["sequence"])],
+        dtype=object,
+        index=table.index,
+    )
+    sample_winds = sorted(layout.allowed_round1_winds())
+    return AuditWhitelist(
+        library=layout.library,
+        kit=str(kit),
+        chemistry=chemistry,
+        barcode_table=table,
+        sample_wells=tuple(layout.well_label(1, wind) for wind in sample_winds),
+        allowed_bc1_winds=frozenset(int(wind) for wind in layout.kept_round1_winds()),
+        amplicon_sequence=layout_amplicon(layout),
+        barcode_spans=layout_spans(layout),
+        artifact_sha256=str(layout.whitelist_identity),
+    )
+
+
+def config_layout(cfg: Mapping, config_path, library: str):
+    """The layout of ``library`` from the config (quiet; errors name the key)."""
+    return barcode_layout.load_layout(cfg, config_path, library, quiet=True)
+
+
+def load_audit_config(config_path: Path) -> dict:
+    """Read and validate a pipeline config (``pipeline_config.load_config``)."""
+    return pipeline_config.load_config(config_path)
+
+
+def in_bc1_namespace(wind, allowed_winds) -> bool:
+    """True when the Round-1 well index ``wind`` (int or digit string) is allowed."""
+    return int(wind) in {int(value) for value in allowed_winds}
+
+
+def resolve_r2_paths(
+    cfg: Mapping, library: str, arm: str, config_path=None
+) -> list[Path]:
+    """Barcode-read (R2) FASTQs of one library and arm (``GEX`` or ``gRNA``).
+
+    Resolved through ``fastq_inputs.resolve_fastq_pairs`` (DESIGN.md section
+    4.6), in the order the pipeline uses; errors name the config key.
+    """
+    arm_key = {"GEX": "gex", "gRNA": "grna"}.get(arm)
+    if arm_key is None:
+        raise ValueError(f"arm must be GEX or gRNA, got {arm!r}")
+    pairs = fastq_inputs.resolve_fastq_pairs(
+        cfg, library, arm_key, config_path=None if config_path is None else str(config_path)
+    )
+    if not pairs:
+        raise FileNotFoundError(f"{library} {arm}: no FASTQ pairs resolved")
+    return [Path(pair.r2) for pair in pairs]
 
 
 def read_r2_windows(
@@ -212,7 +373,7 @@ def _calibration_threshold(
 
 
 def make_policy_corrector(
-    contract: BarcodeContract,
+    contract: AuditWhitelist,
     maximum_edits: int,
     calibration_counts: Mapping[tuple[str, str, str], int],
     barcode_table: pd.DataFrame | None = None,
@@ -244,7 +405,7 @@ def classify_native_read(
     sequence: str,
     corrector: PilotBarcodeCorrector,
     native_maximum_edits: int,
-    allowed_bc1_winds: Sequence[str],
+    allowed_bc1_winds: Iterable[int],
     diagnostic_corrector: PilotBarcodeCorrector | None = None,
 ) -> dict:
     if len(sequence) < len(corrector.amplicon):
@@ -263,7 +424,7 @@ def classify_native_read(
     call = corrector.call(sequence)
     if call.valid:
         bc1_wind = call.cell.split("_")[0]
-        if not enforce_bc1_namespace(bc1_wind, allowed_bc1_winds):
+        if not in_bc1_namespace(bc1_wind, allowed_bc1_winds):
             return {
                 "category": "outside_allowed_bc1_namespace",
                 "failed_round": 1,
@@ -345,13 +506,13 @@ def _error_updates(
 def _policy_acceptance(
     sequence: str,
     corrector: PilotBarcodeCorrector,
-    allowed_winds: Sequence[str],
+    allowed_winds: Iterable[int],
 ) -> tuple[bool, bool, str]:
     call = corrector.call(sequence)
     if not call.valid:
         return False, False, ""
     wind = call.cell.split("_")[0]
-    return True, enforce_bc1_namespace(wind, allowed_winds), wind
+    return True, in_bc1_namespace(wind, allowed_winds), wind
 
 
 def load_full_run_validity(output_dir: Path, library: str, arm: str) -> tuple[int, int]:
@@ -376,24 +537,28 @@ def audit_library(
     library: str,
     windows: Sequence[tuple[int, int]] = DEFAULT_WINDOWS,
 ) -> Path:
-    cfg = yaml.safe_load(config_path.read_text())
-    bcinfo, _kits, kit, chemistry, amplicon = setup_runtime(cfg)
-    contract = load_step1a_contract(cfg, config_path, library, amplicon)
-    parity = validate_step2_contract(
-        contract,
-        bcinfo,
-        kit,
-        chemistry,
-        raise_on_mismatch=False,
-        contract_stage="pilot_step2_runtime",
+    cfg = load_audit_config(config_path)
+    step2_layout = config_layout(cfg, config_path, library)
+    step1a_layout = barcode_contract.load_layout_contract(cfg, config_path, library)
+    kit, chemistry = layout_labels(cfg, config_path, step2_layout)
+    contract = audit_whitelist(step1a_layout, kit=kit, chemistry=chemistry)
+    parity = barcode_contract.validate_step2_layout_contract(
+        step2_layout, step1a_layout, raise_on_mismatch=False
+    )
+    # The audit replays Step 2 on a sample; its parity rows keep the stage label
+    # of the Parse-era audit products.
+    parity["contract_stage"] = pd.Series(
+        ["pilot_step2_runtime"] * len(parity), dtype=object, index=parity.index
     )
     whitelist_tables = {
         "Step1a": contract.barcode_table,
-        "Step2_runtime": runtime_barcode_table(bcinfo),
+        "Step2_runtime": audit_whitelist(step2_layout).barcode_table,
     }
 
     records = {
-        arm: read_r2_windows(resolve_r2_paths(cfg, library, arm), windows)
+        arm: read_r2_windows(
+            resolve_r2_paths(cfg, library, arm, config_path=config_path), windows
+        )
         for arm in ("GEX", "gRNA")
     }
     window_names = [f"{start}:{end}" for start, end in windows]
@@ -506,7 +671,7 @@ def audit_library(
                                 (
                                     arm,
                                     str(wind).zfill(2),
-                                    enforce_bc1_namespace(
+                                    in_bc1_namespace(
                                         wind, contract.allowed_bc1_winds
                                     ),
                                 )
@@ -763,8 +928,8 @@ def aggregate(
     aggregate_dir: Path,
     asset_dir: Path,
 ) -> dict[str, pd.DataFrame]:
-    cfg = yaml.safe_load(config_path.read_text())
-    libraries = [item["sublibrary_name"] for item in cfg["libraries"]]
+    cfg = load_audit_config(config_path)
+    libraries = pipeline_config.library_names(cfg)
     aggregate_dir.mkdir(parents=True, exist_ok=True)
     asset_dir.mkdir(parents=True, exist_ok=True)
     stems = (
@@ -827,7 +992,7 @@ def main() -> None:
     args = build_parser().parse_args()
     config_path = Path(args.config).resolve()
     if args.command == "audit":
-        cfg = yaml.safe_load(config_path.read_text())
+        cfg = load_audit_config(config_path)
         result = audit_library(
             config_path,
             resolve_output_dir(config_path, cfg, args.output_dir),

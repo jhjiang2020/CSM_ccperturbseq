@@ -5,9 +5,36 @@ import unittest
 import numpy as np
 import pandas as pd
 
+# A missing anndata skips the module in setUpModule, never with a module-level
+# raise: SkipTest at import aborts a whole dotted-target run.
+try:
+    import anndata  # noqa: F401  (benchmark_guide_methods imports it at load)
+    ANNDATA_MISSING = None
+except ModuleNotFoundError:
+    ANNDATA_MISSING = (
+        'anndata is not installed here; scripts/benchmark_guide_methods.py needs it '
+        '(run in the cluster env splitpipe)')
+
 PATH=Path(__file__).resolve().parents[1]/'scripts/benchmark_guide_methods.py'
-spec=importlib.util.spec_from_file_location('bench_methods',PATH)
-m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m=None
+
+
+def setUpModule():
+    global m
+    if ANNDATA_MISSING:
+        raise unittest.SkipTest(ANNDATA_MISSING)
+    spec=importlib.util.spec_from_file_location('bench_methods',PATH)
+    m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+
+def require_crispat(test):
+    """crispat is an optional benchmark dependency, absent from the pipeline env."""
+    try:
+        import crispat
+    except ModuleNotFoundError:
+        test.skipTest('crispat is not installed in this environment (optional benchmark '
+                      'dependency, installed by submit/setup_assignment_benchmark_env.sh)')
+    return crispat
 
 
 class AssignmentContract(unittest.TestCase):
@@ -48,7 +75,7 @@ class AssignmentContract(unittest.TestCase):
 
     def test_crispat_native_ties_and_threshold(self):
         import tempfile
-        import crispat
+        crispat = require_crispat(self)
         import anndata as ad
         from scipy import sparse
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,7 +134,7 @@ class AssignmentContract(unittest.TestCase):
 
     def test_all_mixture_interfaces(self):
         import tempfile
-        import crispat
+        crispat = require_crispat(self)
         import anndata as ad
         from scipy import sparse
         rng=np.random.default_rng(812)

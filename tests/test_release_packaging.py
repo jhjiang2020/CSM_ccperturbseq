@@ -13,6 +13,31 @@ from scripts.write_fastq_input_identity import build_payload
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def wrapper_scripts():
+    """``submit/*.sh`` without macOS AppleDouble side files (``._*``, binary)."""
+    return [path for path in sorted((ROOT / "submit").glob("*.sh"))
+            if not path.name.startswith("._")]
+
+
+# Native Step 1a/1b entry points (DESIGN.md sections 3 and 7) and what they run.
+NATIVE_STEP1_ASSETS = (
+    "scripts/run_gex_step1a.py",
+    "scripts/gex_preprocess.py",
+    "scripts/gex_grna_preprocess_hook.py",
+    "scripts/gex_grna_filter.py",
+    "scripts/barcode_detect.py",
+    "scripts/gex_star.py",
+    "scripts/run_star_fractional.py",
+    "scripts/run_kallisto_gex.py",
+    "scripts/gex_runtime.py",
+    "scripts/gex_run_context.py",
+    "scripts/gex_counting.py",
+    "scripts/gex_grna_bam_filter.py",
+    "scripts/combine_kallisto_gex.py",
+    "scripts/validate_gex_filter_manifests.py",
+)
+
+
 class ReleasePackagingTest(unittest.TestCase):
     def test_development_and_audit_tools_are_not_packaged(self):
         tracked = subprocess.check_output(
@@ -52,41 +77,43 @@ class ReleasePackagingTest(unittest.TestCase):
             (re.compile(r'\$\{PROJECT_DIR\}/scripts/([A-Za-z0-9_.-]+)'), "scripts"),
             (re.compile(r'\$\{PROJECT_DIR\}/patches/([A-Za-z0-9_.-]+)'), "patches"),
         )
-        for wrapper in sorted((ROOT / "submit").glob("*.sh")):
+        untracked = []
+        for wrapper in wrapper_scripts():
             text = wrapper.read_text()
             for pattern, directory in patterns:
                 for name in pattern.findall(text):
                     relative = f"{directory}/{name}"
                     self.assertTrue((ROOT / relative).is_file(), (wrapper.name, relative))
-                    self.assertIn(relative, tracked, (wrapper.name, relative))
+                    if relative not in tracked:
+                        untracked.append((wrapper.name, relative))
+        self.assertEqual(untracked, [], "runtime assets named by a wrapper must be committed")
 
     def test_step1a_runtime_assets_are_git_tracked(self):
-        assets = (
-            "patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch",
-            "scripts/splitpipe_gex_wrapper.py",
-            "scripts/gex_grna_preprocess_hook.py",
-            "scripts/gex_grna_filter.py",
-            "scripts/gex_grna_bam_filter.py",
-            "scripts/write_fastq_input_identity.py",
-            "scripts/run_star_fractional.py",
-            "scripts/gex_counting.py",
-            "scripts/gex_runtime.py",
-        )
         tracked = set(subprocess.check_output(
             ["git", "ls-files"], cwd=ROOT, text=True
         ).splitlines())
-        for relative in assets:
+        for relative in NATIVE_STEP1_ASSETS:
             self.assertTrue((ROOT / relative).is_file(), relative)
-            self.assertIn(relative, tracked, relative)
+        untracked = [relative for relative in NATIVE_STEP1_ASSETS if relative not in tracked]
+        self.assertEqual(untracked, [], "native Step 1a/1b assets must be committed")
 
-    def test_existing_alignment_step1a_supplies_mol_statistics(self):
-        text = (ROOT / "submit/submit_step1a_gex_array.sh").read_text()
-        self.assertIn('SOURCE_PRE_ALIGN_STATS="${SOURCE_SUBLIB}/process/pre_align_stats.csv"', text)
-        self.assertIn('--source-pre-align-stats "${SOURCE_PRE_ALIGN_STATS}"', text)
-        self.assertLess(
-            text.index('--source-pre-align-stats "${SOURCE_PRE_ALIGN_STATS}"'),
-            text.index("    run_star_quantification\n", text.index('--source-pre-align-stats "${SOURCE_PRE_ALIGN_STATS}"')),
-        )
+    def test_native_step1_entry_points(self):
+        for relative in NATIVE_STEP1_ASSETS:
+            self.assertTrue((ROOT / relative).is_file(), relative)
+        step1a = (ROOT / "submit/submit_step1a_gex_array.sh").read_text()
+        self.assertIn('python3 "${SCRIPTS_DIR}/run_gex_step1a.py"', step1a)
+        step1b = (ROOT / "submit/submit_step1b_gex_combine.sh").read_text()
+        self.assertIn('python3 "${SCRIPTS_DIR}/combine_kallisto_gex.py" --config "${CONFIG}"', step1b)
+        self.assertLess(step1b.index("validate_gex_filter_manifests.py"),
+                        step1b.index("combine_kallisto_gex.py\""))
+        for text in (step1a, step1b):
+            self.assertNotRegex(text, r"splitpipe_(gex_)?wrapper|split-pipe\b|SPLITPIPE")
+            self.assertNotIn("patches/", text)
+            self.assertNotIn("--write-star-", text)
+            self.assertNotIn("--validate-star-", text)
+            self.assertNotIn("existing_alignment", text)
+        driver = (ROOT / "scripts/run_gex_step1a.py").read_text()
+        self.assertNotRegex(driver, r"(?m)^\s*(import|from)\s+\S*splitpipe")
 
     def test_c2_case_study_release_assets_are_tracked(self):
         tracked = set(subprocess.check_output(
@@ -122,7 +149,9 @@ class ReleasePackagingTest(unittest.TestCase):
         text = (ROOT / "submit/submit_c2_gex_grna_case_study.sh").read_text()
         self.assertNotIn('CONDA_ENV}" != "splitpipe', text)
         self.assertIn('conda activate "${CONDA_ENV}"', text)
-        self.assertIn("import pandas, pysam, splitpipe, yaml", text)
+        # Native v3: the environment probe needs no Parse split-pipe package.
+        self.assertIn("import pandas, pysam, yaml", text)
+        self.assertNotRegex(text, r"(?m)^[^#\n]*\bimport\b[^\n]*\bsplitpipe\b")
 
     def test_quickstart_publishes_cross_user_environment(self):
         text = (ROOT / "README.md").read_text()
@@ -132,8 +161,33 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertIn("No personal Conda/kallisto installation", text)
         self.assertNotIn("/home/unix/jjiahao/", text)
 
+    def test_v3_guides_exist_and_are_linked(self):
+        # Error messages of the pipeline point at the migration guide.
+        for relative in ("docs/MIGRATING_TO_V3.md", "docs/AUTO_DETECTION.md"):
+            self.assertTrue((ROOT / relative).is_file(), relative)
+        for script in ("scripts/pipeline_config.py", "scripts/run_gex_step1a.py"):
+            self.assertIn('MIGRATION_GUIDE = "docs/MIGRATING_TO_V3.md"',
+                          (ROOT / script).read_text(), script)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("(docs/MIGRATING_TO_V3.md)", readme)
+        self.assertIn("(docs/AUTO_DETECTION.md)", readme)
+        self.assertIn("## v3.0", (ROOT / "RELEASE_NOTES.md").read_text())
+        # Committed docs never point into the agent-facing tree.
+        for relative in ("README.md", "RELEASE_NOTES.md", "docs/MIGRATING_TO_V3.md",
+                         "docs/AUTO_DETECTION.md"):
+            self.assertNotIn(".agents/", (ROOT / relative).read_text(), relative)
+
+    def test_requirements_name_native_runtime_dependencies(self):
+        lines = [line.split("#", 1)[0].strip()
+                 for line in (ROOT / "requirements_extra.txt").read_text().splitlines()]
+        packages = {re.split(r"[<>=!~ ]", line, 1)[0].lower() for line in lines if line}
+        for name in ("pyyaml", "numpy", "pandas", "scipy", "anndata", "h5py", "pysam",
+                     "matplotlib", "edlib"):
+            self.assertIn(name, packages)
+        self.assertNotIn("splitpipe", packages)
+
     def test_every_multislot_production_wrapper_has_matching_binding(self):
-        for path in sorted((ROOT / "submit").glob("*.sh")):
+        for path in wrapper_scripts():
             text = path.read_text()
             match = re.search(r"^#\$ -pe smp (\d+)\s*$", text, re.MULTILINE)
             if not match:
@@ -146,7 +200,7 @@ class ReleasePackagingTest(unittest.TestCase):
             self.assertIn("NSLOTS", text, path.name)
 
     def test_production_wrappers_have_no_personal_conda_fallback(self):
-        for path in sorted((ROOT / "submit").glob("*.sh")):
+        for path in wrapper_scripts():
             self.assertNotIn("$HOME/my-conda", path.read_text(), path.name)
 
     def test_input_identity_preserves_numeric_wrapper_order(self):

@@ -17,49 +17,45 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 import pandas as pd
-import yaml
 
 try:
     import edlib
 except ImportError:
     edlib = None
 
+# Sibling imports (DESIGN.md section 14, rule 10). Whitelists come from the
+# native barcode layout (barcode_rejection_qc helpers); no Parse module is used.
 try:
-    from scripts.barcode_contract import (
-        BarcodeContract,
-        load_step1a_contract,
-        runtime_barcode_table,
-    )
-    from scripts.barcode_rejection_qc import (
-        _calibration_threshold,
-        load_full_run_validity,
-        make_policy_corrector,
-        resolve_output_dir,
-        resolve_r2_paths,
-        setup_runtime,
-    )
+    import scripts.barcode_contract as barcode_contract
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_contract"):
+        raise
+    import barcode_contract
+try:
+    import scripts.barcode_rejection_qc as barcode_qc
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_rejection_qc"):
+        raise
+    import barcode_rejection_qc as barcode_qc
+try:
     from scripts.qc_gex_grna_contamination import (
         FixedLengthBarcodeEditIndex,
         PilotBarcodeCorrector,
     )
-except ImportError:
-    from barcode_contract import (
-        BarcodeContract,
-        load_step1a_contract,
-        runtime_barcode_table,
-    )
-    from barcode_rejection_qc import (
-        _calibration_threshold,
-        load_full_run_validity,
-        make_policy_corrector,
-        resolve_output_dir,
-        resolve_r2_paths,
-        setup_runtime,
-    )
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.qc_gex_grna_contamination"):
+        raise
     from qc_gex_grna_contamination import (
         FixedLengthBarcodeEditIndex,
         PilotBarcodeCorrector,
     )
+
+AuditWhitelist = barcode_qc.AuditWhitelist
+_calibration_threshold = barcode_qc._calibration_threshold
+load_full_run_validity = barcode_qc.load_full_run_validity
+make_policy_corrector = barcode_qc.make_policy_corrector
+resolve_output_dir = barcode_qc.resolve_output_dir
+resolve_r2_paths = barcode_qc.resolve_r2_paths
 
 
 AMPLICON_LENGTH = 58
@@ -76,6 +72,14 @@ LINKER_SPECS = {
     "L12": (L12, 38),
 }
 ROUND_LABELS = {1: "BC1", 2: "BC2", 3: "BC3"}
+# Barcode source of each decoder profile (decoder_summary.csv column and
+# manifest). Products made before v3 lack the column; their step2_historical
+# profile decoded the Parse runtime collection ("configured_runtime_collection").
+PROFILE_BARCODE_SOURCES = {
+    "step1a_native": "persisted_step1a_contract",
+    "step2_historical": "config_barcode_layout",
+    "step2_future_contract_aligned": "persisted_step1a_contract",
+}
 FORBIDDEN_PUBLIC_COLUMNS = {
     "read_id",
     "record_index",
@@ -221,7 +225,7 @@ def collect_sample_and_calibration(
 
 
 def fixed_parts(
-    sequence: str, contract: BarcodeContract
+    sequence: str, contract: AuditWhitelist
 ) -> dict[int, str]:
     result = {}
     for round_number in (1, 2, 3):
@@ -458,15 +462,15 @@ def linker_anchored_parts(
 def decoder_call(
     profile: DecoderProfile,
     sequence: str,
-    allowed_winds: Sequence[str],
+    allowed_winds: Iterable[int],
 ) -> dict:
     gate_pass = len(sequence) >= profile.r2_min_length
     call = profile.corrector.call(sequence) if gate_pass else None
     unrestricted = bool(call and call.valid)
     in_namespace = False
     if unrestricted:
-        in_namespace = (
-            str(call.cell.split("_")[0]).zfill(2) in allowed_winds
+        in_namespace = barcode_qc.in_bc1_namespace(
+            call.cell.split("_")[0], allowed_winds
         )
     accepted = unrestricted and (
         in_namespace if profile.enforce_namespace else True
@@ -548,19 +552,25 @@ def audit_library(
     library: str,
     evaluation_reads: int = EVALUATION_READS,
 ) -> Path:
-    cfg = yaml.safe_load(config_path.read_text())
-    bcinfo, _kits, kit, chemistry, amplicon = setup_runtime(cfg)
-    contract = load_step1a_contract(
-        cfg, config_path, library, amplicon
+    cfg = barcode_qc.load_audit_config(config_path)
+    # "runtime" is the layout of the config, which gRNA Step 2 decodes with;
+    # the contract is the layout GEX Step 1a was made with.
+    runtime_layout = barcode_qc.config_layout(cfg, config_path, library)
+    kit, chemistry = barcode_qc.layout_labels(cfg, config_path, runtime_layout)
+    contract = barcode_qc.audit_whitelist(
+        barcode_contract.load_layout_contract(cfg, config_path, library),
+        kit=kit,
+        chemistry=chemistry,
     )
-    runtime_table = runtime_barcode_table(bcinfo)
+    amplicon = contract.amplicon_sequence
+    runtime_table = barcode_qc.audit_whitelist(runtime_layout).barcode_table
     canonical_base = make_policy_corrector(contract, 2, {})
     runtime_base = make_policy_corrector(
         contract, 2, {}, barcode_table=runtime_table
     )
 
-    gex_r2_paths = resolve_r2_paths(cfg, library, "GEX")
-    grna_r2_paths = resolve_r2_paths(cfg, library, "gRNA")
+    gex_r2_paths = resolve_r2_paths(cfg, library, "GEX", config_path=config_path)
+    grna_r2_paths = resolve_r2_paths(cfg, library, "gRNA", config_path=config_path)
     gex_sample, gex_calibration, gex_manifest = collect_sample_and_calibration(
         gex_r2_paths,
         library,
@@ -604,9 +614,7 @@ def audit_library(
             True,
         ),
     ]
-    allowed_bc1_winds = frozenset(
-        str(value).zfill(2) for value in contract.allowed_bc1_winds
-    )
+    allowed_bc1_winds = frozenset(int(value) for value in contract.allowed_bc1_winds)
     harmonized = {
         (calibration, distance): make_policy_corrector(
             contract,
@@ -851,9 +859,8 @@ def audit_library(
                     corrector = harmonized[(calibration, distance)]
                     call = corrector.call(sequence)
                     before = bool(call.valid)
-                    after = before and (
-                        str(call.cell.split("_")[0]).zfill(2)
-                        in allowed_bc1_winds
+                    after = before and barcode_qc.in_bc1_namespace(
+                        call.cell.split("_")[0], allowed_bc1_winds
                     )
                     policy_counts[
                         (arm, calibration, distance, False)
@@ -887,6 +894,7 @@ def audit_library(
                     "sublibrary": library,
                     "input_arm": arm,
                     "decoder": profile.name,
+                    "barcode_source": PROFILE_BARCODE_SOURCES[profile.name],
                     "sampled_reads": sampled,
                     "r2_length_gate_reads": decoder_counts[
                         (arm, profile.name, "gate_pass")
@@ -1179,21 +1187,24 @@ def audit_library(
         ),
         "decoder_profiles": {
             "step1a_native": {
-                "barcode_source": "persisted_step1a_contract",
+                "barcode_source": PROFILE_BARCODE_SOURCES["step1a_native"],
                 "maximum_edit_distance": 2,
                 "calibration_arm": "GEX",
                 "r2_min_length": STEP1A_R2_MIN_LENGTH,
                 "namespace_enforced": False,
             },
             "step2_historical": {
-                "barcode_source": "configured_runtime_collection",
+                # The name is kept for product continuity; since v3 this is
+                # the Step 2 decoder on the config's barcode layout, not the
+                # Parse runtime collection.
+                "barcode_source": PROFILE_BARCODE_SOURCES["step2_historical"],
                 "maximum_edit_distance": 1,
                 "calibration_arm": "gRNA",
                 "r2_min_length": STEP2_R2_MIN_LENGTH,
                 "namespace_enforced": False,
             },
             "step2_future_contract_aligned": {
-                "barcode_source": "persisted_step1a_contract",
+                "barcode_source": PROFILE_BARCODE_SOURCES["step2_future_contract_aligned"],
                 "maximum_edit_distance": 1,
                 "calibration_arm": "gRNA",
                 "r2_min_length": STEP2_R2_MIN_LENGTH,
@@ -1322,8 +1333,8 @@ def aggregate(
     aggregate_dir: Path,
     asset_dir: Path,
 ) -> dict[str, pd.DataFrame]:
-    cfg = yaml.safe_load(config_path.read_text())
-    libraries = [item["sublibrary_name"] for item in cfg["libraries"]]
+    cfg = barcode_qc.load_audit_config(config_path)
+    libraries = barcode_qc.pipeline_config.library_names(cfg)
     aggregate_dir.mkdir(parents=True, exist_ok=True)
     asset_dir.mkdir(parents=True, exist_ok=True)
     products = {}
@@ -1418,7 +1429,7 @@ def main() -> None:
     args = build_parser().parse_args()
     config_path = Path(args.config).resolve()
     if args.command == "audit":
-        cfg = yaml.safe_load(config_path.read_text())
+        cfg = barcode_qc.load_audit_config(config_path)
         result = audit_library(
             config_path,
             resolve_output_dir(config_path, cfg, args.output_dir),

@@ -82,8 +82,11 @@ guideseq:
 grna_matching:
   max_lev_dist: 3
   max_lev_dist_ibar: 3
+  # Q1 follows the current Step 3 matcher rules. compat: v2_1 restores the
+  # v2.1 iBAR-correction and first-spacer rules for comparison with old reports.
+  # compat: v2_1
 
 # --- QC Processing ---
 qc_processing:
   max_reads: 0
-  n_workers: 8
+  # Workers come from --n-workers (submit_q1_guideseq.sh passes NSLOTS).

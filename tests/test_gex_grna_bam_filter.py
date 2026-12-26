@@ -70,6 +70,79 @@ class BamFilterUnitTests(unittest.TestCase):
             )
             self.assertEqual(same["output_bam_sha256"], payload["output_bam_sha256"])
 
+    def _fresh_fixture(self, root):
+        sandbox = root / "gex_C1"
+        source = sandbox / "process/barcode_headAligned_sorted.bam"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fresh-native-bam")
+        filter_manifest = root / "rejected_pairs.complete.json"
+        filter_manifest.write_text(json.dumps({
+            "schema_version": 4, "complete": True, "library": "C1", "run_id": "run1",
+            "reference_sha256": "reference", "filter_settings_sha256": "settings",
+            "survivor_tso_trim_policy": "full_tso_endpoint_then_parse_exact_17mer",
+            "statistics": {"csm_gex_filter_positive_reads": 1,
+                           "csm_gex_filter_positive_valid_barcode_reads": 1},
+        }))
+        return sandbox, source, filter_manifest
+
+    def test_native_register_fresh_requires_the_star_driver_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox, source, filter_manifest = self._fresh_fixture(Path(tmp))
+            process = sandbox / "process"
+            (process / "run_definition.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "star_alignment.json is missing"):
+                bam_filter.register_fresh_harmonized_bam(source, sandbox, filter_manifest, library="C1")
+            record = process / "star_alignment.json"
+            body = {"status": "error",
+                    "sorted_bam": {"file": source.name, "size_bytes": source.stat().st_size}}
+            record.write_text(json.dumps(body))
+            with self.assertRaisesRegex(ValueError, "check B6"):
+                bam_filter.register_fresh_harmonized_bam(source, sandbox, filter_manifest, library="C1")
+            body["status"] = "ok"
+            body["sorted_bam"]["size_bytes"] += 1
+            record.write_text(json.dumps(body))
+            with self.assertRaisesRegex(ValueError, "is not the BAM recorded"):
+                bam_filter.register_fresh_harmonized_bam(source, sandbox, filter_manifest, library="C1")
+            self.assertFalse((process / "csm_harmonized_bam.complete.json").exists())
+            body["sorted_bam"]["size_bytes"] -= 1
+            record.write_text(json.dumps(body))
+            payload, completion = bam_filter.register_fresh_harmonized_bam(
+                source, sandbox, filter_manifest, library="C1")
+            self.assertTrue(completion.is_file())
+            self.assertFalse(payload["alignment_reused"])
+            self.assertEqual(payload["alignment_record"], str(record.resolve()))
+            self.assertRegex(payload["alignment_record_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_register_fresh_refuses_another_bam_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox, source, filter_manifest = self._fresh_fixture(Path(tmp))
+            other = source.with_name("barcode_headAligned_sorted.B6_failed.bam")
+            other.write_bytes(b"failed")
+            with self.assertRaisesRegex(ValueError, "Step 1a sorted-BAM contract"):
+                bam_filter.register_fresh_harmonized_bam(other, sandbox, filter_manifest, library="C1")
+
+    def test_cli_rejects_an_existing_alignment_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sandbox, source, filter_manifest = self._fresh_fixture(root)
+            config = root / "config.yaml"
+            config.write_text(json.dumps({"gex_decontamination": {
+                "enabled": True, "existing_alignment": {"enabled": True}}}))
+            command = [sys.executable, "-B", str(SCRIPT), "--register-fresh", "--config", str(config),
+                       "--source-bam", str(source), "--output-dir", str(sandbox),
+                       "--filter-manifest", str(filter_manifest), "--library", "C1"]
+            refused = subprocess.run(command, capture_output=True, text=True,
+                                     env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("gex_decontamination.existing_alignment.enabled", refused.stderr)
+            self.assertFalse((sandbox / "process/csm_harmonized_bam.complete.json").exists())
+            config.write_text(json.dumps({"gex_decontamination": {
+                "enabled": True, "existing_alignment": {"enabled": False}}}))
+            accepted = subprocess.run(command, capture_output=True, text=True,
+                                      env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertTrue((sandbox / "process/csm_harmonized_bam.complete.json").is_file())
+
     def test_raw_header_and_splitpipe_qname_normalize_to_same_id(self):
         raw = "@A00488:1:FC:1:1101:1000:2000 1:N:0:INDEX"
         qname = "01_02_03__T__1_2_3__AAA_CCC_GGG__UMI__STAMP__OH_@A00488:1:FC:1:1101:1000:2000"

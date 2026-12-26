@@ -85,6 +85,11 @@ _DEFAULTS = {
     'step4': (4, 32, 4, None, None),
     'step5': (1, 32, 4, None, None),
     'kallisto_reference': (8, 8, 12, None, 'RedHat8'),
+    # Native GEX arm (DESIGN.md section 8 and 7.1): layout auto-detection and the
+    # reference builder; values equal the #$ defaults of submit_barcode_detect.sh
+    # and submit_build_gex_reference.sh.
+    'barcode_detect': (4, 4, 2, None, 'RedHat8'),
+    'build_gex_reference': (16, 8, 12, None, 'RedHat8'),
     'kallisto_benchmark': (16, 8, 12, None, 'RedHat8'),
     'shared_kallisto_environment': (4, 8, 3, None, 'RedHat8'),
     'q1': (8, 4, 12, None, None),
@@ -351,12 +356,43 @@ def submit(config_path, profile, args, *, dry_run=False, record=None):
     return match[1]
 
 
-def pipeline(config_path, steps, dry_run):
+# Optional worker flags of Steps 3-5 (DESIGN.md section 18), passed to the
+# workers as qsub -v variables only when the caller gives them:
+# flag -> (environment variable, profiles that read it, pipeline step).
+STEP_FLAGS = {
+    'legacy_step3': ('CSM_LEGACY_STEP3', ('step4', 'step1c_aggregate'), '4'),
+    'allow_missing_library': ('CSM_ALLOW_MISSING_LIBRARY', ('step3', 'step4', 'step1c_aggregate'), '3,4'),
+    'legacy_step4': ('CSM_LEGACY_STEP4', ('step5',), '5'),
+}
+
+
+def step_flag_environment(flags, selected):
+    """``{profile: ',VAR=true...'}`` for the requested worker flags.
+
+    A flag whose steps are all outside the selection is an error, so a flag
+    never silently does nothing.
+    """
+    extra = {}
+    for name in sorted(flags or ()):
+        if name not in STEP_FLAGS:
+            raise ValueError(f'Unknown step flag {name!r}; known: {sorted(STEP_FLAGS)}')
+        variable, profiles, steps = STEP_FLAGS[name]
+        if not set(steps.split(',')) & selected:
+            option = '--' + name.replace('_', '-')
+            raise ValueError(f'{option} applies to Step {steps.replace(",", "/")}, which is not '
+                             'among the selected --steps')
+        for profile in profiles:
+            extra[profile] = extra.get(profile, '') + f',{variable}=true'
+    return extra
+
+
+def pipeline(config_path, steps, dry_run, *, step_flags=None):
     cfg = read_config(config_path)
     resources = validate_all(config_path)  # Fail before submitting a partial graph.
     selected = {'1', '2', '3', '4', '5'} if steps == 'all' else set(steps.split(','))
     if not selected or not selected <= {'1', '2', '3', '4', '5'}:
         raise ValueError('--step must be all or a comma-separated subset of 1,2,3,4,5')
+    flag_environment = step_flag_environment(step_flags, selected)
     project = Path(cfg['paths']['project_dir'])
     logs = Path(cfg['paths'].get('log_dir', project / 'logs'))
     count = len(cfg.get('libraries', []))
@@ -433,6 +469,8 @@ def pipeline(config_path, steps, dry_run):
         extra_env = ',CSM_STEP1C_GEX_READY=true' if profile == 'step4' and 'step1c_aggregate' in jobs else ''
         if profile == 'step3_pilot':
             extra_env += ',CSM_GRNA_PREFLIGHT=true'
+        else:
+            extra_env += flag_environment.get(profile, '')
         if profile == 'step5' and (Path(cfg['paths'].get('output_dir', project / 'output')) / 'combined_adata.h5ad').exists():
             print('WARNING: Step 5 rebuilds combined_adata.h5ad. Existing downstream annotations are not merged; the old file will be archived before replacement.', flush=True)
         options = ['-N', name, '-j', 'y', '-v', env + extra_env,
@@ -458,10 +496,19 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--record')
     parser.add_argument('--validate', action='store_true')
+    parser.add_argument('--legacy-step3', action='store_true',
+                        help='with --pipeline: Step 4 accepts match files without a Step 3 record')
+    parser.add_argument('--allow-missing-library', action='store_true',
+                        help='with --pipeline: Steps 3 and 4 skip (and record) a library without input')
+    parser.add_argument('--legacy-step4', action='store_true',
+                        help='with --pipeline: Step 5 accepts Step 4 products without a record')
     parser.add_argument('qsub_args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    flags = [name for name in STEP_FLAGS if getattr(args, name)]
+    if flags and not args.pipeline:
+        parser.error('--legacy-step3, --allow-missing-library and --legacy-step4 need --pipeline')
     if args.pipeline:
-        pipeline(args.config, args.steps, args.dry_run)
+        pipeline(args.config, args.steps, args.dry_run, step_flags=flags)
         return
     if args.validate:
         print(json.dumps({key: payload(value) for key, value in validate_all(args.config).items()}, sort_keys=True, indent=2))

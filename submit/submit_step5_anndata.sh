@@ -53,8 +53,33 @@ echo "  Date: $(date)"
 echo "  Job:  ${JOB_ID:-local}"
 echo "=========================================="
 
+# --- Optional pass-through flags (only when the caller gives them) ---
+# Accepted as arguments after the script name or as qsub -v variables:
+#   --legacy-step4           or CSM_LEGACY_STEP4=true
+STEP_FLAGS=()
+add_step_flag() {
+    local flag="$1" present
+    for present in ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}; do
+        [[ "${present}" == "${flag}" ]] && return 0
+    done
+    STEP_FLAGS+=("${flag}")
+}
+for argument in "$@"; do
+    case "${argument}" in
+        --legacy-step4) add_step_flag "${argument}" ;;
+        *) echo "ERROR: unsupported argument ${argument} (accepted: --legacy-step4)" >&2; exit 2 ;;
+    esac
+done
+case "${CSM_LEGACY_STEP4:-false}" in
+    true) add_step_flag --legacy-step4 ;;
+    false) ;;
+    *) echo "ERROR: CSM_LEGACY_STEP4 must be true or false, got ${CSM_LEGACY_STEP4}" >&2; exit 2 ;;
+esac
+if [[ ${#STEP_FLAGS[@]} -gt 0 ]]; then echo "Pass-through flags: ${STEP_FLAGS[*]}"; fi
+
 # --- Run ---
-python "${SCRIPTS_DIR}/05_build_anndata.py" --config "${CONFIG}"
+python "${SCRIPTS_DIR}/05_build_anndata.py" --config "${CONFIG}" \
+    ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}
 
 echo ""
 echo "Step 5 complete: $(date)"

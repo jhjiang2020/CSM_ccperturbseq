@@ -1,5 +1,7 @@
 # GEX gRNA decontamination — current v2.0 guide
 
+> Note: the Parse wrapper (`scripts/splitpipe_gex_wrapper.py`) and patch (`patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch`) named below were removed in v3 and live in commit 1e65ba9.
+
 Resource requests for every maintained stage are optional YAML settings; see
 [UGER resources](UGER_RESOURCES.md) for CPU/RAM/time defaults, array limits,
 site configuration and examples of increasing resources.

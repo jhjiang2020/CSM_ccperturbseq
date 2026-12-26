@@ -1,10 +1,14 @@
+import argparse
+import gzip
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import pandas as pd
+import yaml
 
+from scripts import barcode_layout as bl
 from scripts.gex_demux_qc import (
     bases_mask,
     choose_orientation_command,
@@ -13,7 +17,10 @@ from scripts.gex_demux_qc import (
     render_samplesheet,
     reverse_complement,
     summarize_stats,
+    verify_read_roles_command,
 )
+
+CUSTOM_DIR = Path(__file__).resolve().parents[1] / "references" / "barcode_sets" / "custom"
 
 
 SAMPLES = pd.DataFrame(
@@ -187,6 +194,73 @@ class GexDemuxQcTest(unittest.TestCase):
                 (Path(tmp) / "index_orientation.json").exists(),
                 "probe detail must be written even when the gate fails",
             )
+
+
+class VerifyReadRolesTest(unittest.TestCase):
+    """verify-read-roles on a synthetic barcode layout (tracked custom sets)."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        cfg = {
+            "paths": {
+                "output_dir": str(self.root / "output"),
+                "fastq_dir": str(self.root),
+                "barcode_set_dirs": [str(CUSTOM_DIR)],
+            },
+            "barcode_layout": {
+                "schema": 1,
+                "read_structure": "v3",
+                "round1": {"sets": ["csm-B-R1-rank2"]},
+                "round2": {"sets": ["csm-B-L-rank2"]},
+                "round3": {"sets": ["csm-B-L-rank3"]},
+                "samples": {"ctrl": "A1:B12"},
+            },
+            "libraries": [{"sublibrary_name": "S1", "gex_prefix": "GEX_S1"}],
+        }
+        self.config = self.root / "config.yaml"
+        self.config.write_text(yaml.safe_dump(cfg))
+        layout = bl.load_layout(cfg, None, "S1", quiet=True)
+        r1 = list(layout.rounds[1].by_sequence)[0]
+        r2 = list(layout.rounds[2].by_sequence)[0]
+        r3 = list(layout.rounds[3].by_sequence)[0]
+        self.amplicon = (
+            "ACGTACGTAC" + r3 + "ATGAGGGGTCAG" + r2 + "TCCAACCACCTC" + r1 + "TTTT"
+        )
+
+    def _fastq(self, name, sequences):
+        path = self.root / name
+        with gzip.open(path, "wt") as handle:
+            for index, sequence in enumerate(sequences):
+                handle.write(f"@r{index}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+        return path
+
+    def _args(self, r1, r2, output, library=None):
+        return argparse.Namespace(
+            config=str(self.config), library=library, r1=str(r1), r2=str(r2),
+            records=100, minimum_fraction=0.20, output=str(output),
+        )
+
+    def test_barcode_read_is_r2(self):
+        r1 = self._fastq("r1.fastq.gz", ["G" * 62] * 10)
+        r2 = self._fastq("r2.fastq.gz", [self.amplicon] * 8 + ["A" * 62] * 2)
+        output = self.root / "roles.json"
+        verify_read_roles_command(self._args(r1, r2, output))
+        payload = json.loads(output.read_text())
+        self.assertEqual(payload["barcode_read"], "R2")
+        self.assertEqual(payload["observed"]["R2"]["all_three_rounds_exact"], 8)
+        self.assertEqual(payload["amplicon_length"], 58)
+        self.assertEqual(payload["barcode_spans"], {"1": [50, 58], "2": [30, 38], "3": [10, 18]})
+        self.assertEqual((payload["kit"], payload["chemistry"], payload["library"]),
+                         ("barcode_layout", "v3", "S1"))
+
+    def test_swapped_mates_stop_with_a_nonzero_exit(self):
+        r1 = self._fastq("r1.fastq.gz", [self.amplicon] * 10)
+        r2 = self._fastq("r2.fastq.gz", ["G" * 62] * 10)
+        with self.assertRaises(SystemExit) as caught:
+            verify_read_roles_command(self._args(r1, r2, self.root / "roles.json", "S1"))
+        self.assertIn("swapped", str(caught.exception.code))
 
 
 if __name__ == "__main__":

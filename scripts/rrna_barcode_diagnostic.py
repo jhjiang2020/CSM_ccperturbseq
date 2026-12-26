@@ -34,22 +34,33 @@ import numpy as np
 import pandas as pd
 import yaml
 
+# Sibling imports (DESIGN.md section 14, rule 10). Barcode whitelists and the
+# read structure come from the native barcode layout; no Parse module is used.
 try:
-    from scripts.barcode_contract import (
-        expand_well_range,
-        load_runtime_kit_contract,
-        load_step1a_contract,
-    )
-    from scripts.barcode_rejection_qc import make_policy_corrector, setup_runtime
-    from scripts.qc_fastq_resolver import resolve_library_pairs
-except ImportError:
-    from barcode_contract import (
-        expand_well_range,
-        load_runtime_kit_contract,
-        load_step1a_contract,
-    )
-    from barcode_rejection_qc import make_policy_corrector, setup_runtime
-    from qc_fastq_resolver import resolve_library_pairs
+    import scripts.barcode_contract as barcode_contract
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_contract"):
+        raise
+    import barcode_contract
+try:
+    import scripts.barcode_rejection_qc as barcode_qc
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_rejection_qc"):
+        raise
+    import barcode_rejection_qc as barcode_qc
+try:
+    import scripts.fastq_inputs as fastq_inputs
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.fastq_inputs"):
+        raise
+    import fastq_inputs
+
+make_policy_corrector = barcode_qc.make_policy_corrector
+
+# Barcode-contract modes of full-audit: the layout GEX Step 1a was made with
+# (process directory, native or Parse-made), or the layout of the config (for
+# libraries without a Step 1a run, e.g. external or protocol-test libraries).
+CONTRACT_MODES = ("step1a", "config")
 
 
 LIBRARIES = ("C1", "C2", "T1", "T2")
@@ -796,15 +807,10 @@ def resolve_star(value: str | None, cfg: Mapping) -> str:
     discovered = shutil.which("STAR")
     if discovered:
         return discovered
-    splitpipe = Path(str(cfg["paths"]["splitpipe_dir"]))
-    candidates = (
-        splitpipe / "external" / "STAR",
-        splitpipe / "bin" / "STAR",
+    raise FileNotFoundError(
+        "STAR is not on PATH; pass --star or set config key "
+        "rrna_barcode_diagnostic.star to the STAR executable"
     )
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-    raise FileNotFoundError("STAR is not on PATH and no configured STAR was found")
 
 
 def star_command(
@@ -1360,6 +1366,45 @@ def run_star_multimap_reconciliation(
     return result
 
 
+def layout_probe_frame(layout) -> pd.DataFrame:
+    """Round-1 decoding whitelist of a layout as ``bc_round, sequence, bci, wind, stype``.
+
+    ``bci`` is the effective bci of the layout, the value the replica decoder
+    reports in ``BarcodeCall.barcode_indices``.
+    """
+    rows = [
+        {
+            "bc_round": 1,
+            "sequence": sequence,
+            "bci": int(row.bci),
+            "wind": int(row.wind),
+            "stype": row.stype,
+        }
+        for sequence, row in layout.rounds[1].by_sequence.items()
+    ]
+    return pd.DataFrame(rows, columns=["bc_round", "sequence", "bci", "wind", "stype"])
+
+
+def _layout_set_records(layout, contract) -> list[dict]:
+    """Per-round barcode sets of a layout (ids, hashes, decoded sequences)."""
+    records = []
+    for round_number in (1, 2, 3):
+        whitelist = layout.rounds[round_number]
+        records.append(
+            {
+                "bc_round": round_number,
+                "set_ids": list(whitelist.set_ids),
+                "set_table_sha256": [
+                    str(barcode_set.table_sha256) for barcode_set in whitelist.sets
+                ],
+                "sequences": int(
+                    (contract.barcode_table["bc_round"] == round_number).sum()
+                ),
+            }
+        )
+    return records
+
+
 def prepare_corrector(
     cfg: Mapping,
     config_path: Path,
@@ -1367,85 +1412,69 @@ def prepare_corrector(
     r2_paths: Sequence[str],
     *,
     contract_mode: str = "step1a",
-    sample_well_range: str = "A1-B12",
     calibration_start: int = 3_000_000,
     calibration_end: int = 4_000_000,
 ):
-    bcinfo, _kits, kit, chemistry, amplicon = setup_runtime(cfg)
-    if contract_mode == "step1a":
-        contract = load_step1a_contract(cfg, config_path, library, amplicon)
-        process_dir = (
-            Path(str(cfg["paths"]["output_dir"])) / f"gex_{library}" / "process"
+    """Barcode whitelist, calibrated replica decoder and probe-type maps.
+
+    ``contract_mode`` ``step1a``: the layout GEX Step 1a was made with, read
+    from the library's process directory (``barcode_extraction.step1a_process_template``;
+    native ``run_definition.json`` or Parse-made ``run_proc_def.json`` plus
+    ``barcode_data.csv``). ``config``: the layout of the config
+    (``barcode_layout`` block, or the legacy ``splitpipe`` keys), for libraries
+    without a Step 1a run.
+    """
+    if contract_mode not in CONTRACT_MODES:
+        raise ValueError(
+            f"Unknown barcode contract mode {contract_mode!r}; "
+            f"use one of {', '.join(CONTRACT_MODES)}"
         )
-        seq_to_probe, _seq_to_wind, bci_to_probe = probe_type_maps(
-            process_dir / "barcode_data.csv"
+    config_layout = barcode_qc.config_layout(cfg, config_path, library)
+    kit, chemistry = barcode_qc.layout_labels(cfg, config_path, config_layout)
+    if contract_mode == "step1a":
+        layout = barcode_contract.load_layout_contract(cfg, config_path, library)
+        process_dir = barcode_contract.resolve_step1a_process_dir(
+            {**cfg, "barcode_extraction": cfg.get("barcode_extraction") or {}},
+            Path(config_path),
+            library,
         )
         contract_source = {
             "mode": "persisted_step1a",
-            "process_dir": str(process_dir.resolve()),
+            "process_dir": str(process_dir),
+            "vintage": "legacy" if layout.legacy else "native",
         }
-    elif contract_mode == "runtime-kit":
-        sample_wells = expand_well_range(sample_well_range)
-        contract = load_runtime_kit_contract(
-            bcinfo,
-            library=library,
-            kit=kit,
-            chemistry=chemistry,
-            amplicon_sequence=amplicon,
-            sample_wells=sample_wells,
-        )
-        runtime_frames = []
-        for round_number in (1, 2, 3):
-            frame = bcinfo.get_bc_data(round_number).reset_index().copy()
-            frame["bc_round"] = round_number
-            frame["wind"] = frame["sequence"].map(
-                bcinfo.get_seq_to_windzp(round_number)
-            )
-            runtime_frames.append(frame)
-        runtime_table = pd.concat(runtime_frames, ignore_index=True)
-        seq_to_probe, _seq_to_wind, bci_to_probe = probe_type_maps_from_frame(
-            runtime_table
-        )
-        barcode_root = (
-            Path(str(cfg["paths"]["splitpipe_dir"])) / "splitpipe" / "barcodes"
-        )
-        reference_files = []
-        for round_number, barcode_name in enumerate(
-            bcinfo.get_bc_name(0), start=1
-        ):
-            csv_path = barcode_root / f"bc_data_{barcode_name}.csv"
-            dictionary_path = barcode_root / f"bc_dict_{barcode_name}.json"
-            reference_files.append(
-                {
-                    "bc_round": round_number,
-                    "barcode_name": str(barcode_name),
-                    "csv_path": str(csv_path.resolve()),
-                    "csv_sha256": sha256_file(csv_path),
-                    "dictionary_path": str(dictionary_path.resolve()),
-                    "dictionary_sha256": sha256_file(dictionary_path),
-                    "sequences": int(
-                        (contract.barcode_table["bc_round"] == round_number).sum()
-                    ),
-                }
-            )
-        round1_stypes = (
-            runtime_table[runtime_table["bc_round"].astype(int) == 1]["stype"]
-            .astype(str)
-            .value_counts()
-            .sort_index()
-            .to_dict()
-        )
-        contract_source = {
-            "mode": "parse_runtime_kit",
-            "sample_well_range": sample_well_range,
-            "physical_sample_wells": len(sample_wells),
+    else:
+        layout = config_layout
+        contract_source = {"mode": "config_layout"}
+    contract = barcode_qc.audit_whitelist(layout, kit=kit, chemistry=chemistry)
+    seq_to_probe, _seq_to_wind, bci_to_probe = probe_type_maps_from_frame(
+        layout_probe_frame(layout)
+    )
+    round1_stypes = (
+        contract.barcode_table[contract.barcode_table["bc_round"] == 1]["stype"]
+        .astype(str)
+        .value_counts()
+        .sort_index()
+        .to_dict()
+    )
+    well_spec = barcode_qc.legacy_sample_well_spec(cfg, config_path, library=library)
+    contract_source.update(
+        {
+            "whitelist_identity": layout.whitelist_identity,
+            "layout_identity": layout.layout_identity,
+            "read_structure": layout.read_structure.name,
+            "samples": {
+                name: len(winds) for name, winds in layout.samples.items()
+            },
+            "excluded_round1_wells": len(layout.excluded_round1_winds()),
             "round1_probe_types": {
                 str(key): int(value) for key, value in round1_stypes.items()
             },
-            "reference_files": reference_files,
+            "barcode_sets": _layout_set_records(layout, contract),
         }
-    else:
-        raise ValueError(f"Unknown barcode contract mode: {contract_mode}")
+    )
+    if well_spec is not None:
+        contract_source["sample_well_range"] = well_spec
     counts = calibration_counts(
         make_policy_corrector(contract, 2, {}),
         r2_paths,
@@ -1929,6 +1958,25 @@ def summarize_memmaps(
     return summary
 
 
+def resolve_gex_pairs(cfg: Mapping, config_path: Path, library: str) -> list[tuple[str, str]]:
+    """GEX ``(R1, R2)`` pairs of ``library`` in pipeline order.
+
+    Resolved through ``fastq_inputs.resolve_fastq_pairs`` (DESIGN.md section 2
+    rule 8): ``libraries[].gex_fastqs`` when given, else discovery of
+    ``libraries[].gex_prefix`` under ``paths.fastq_dir``; pair 0 is the
+    calibration pair. Errors name the config key.
+    """
+    pairs = fastq_inputs.resolve_fastq_pairs(
+        cfg, library, "gex", config_path=str(config_path)
+    )
+    if not pairs:
+        raise FileNotFoundError(
+            f"{library}: no GEX FASTQ pairs resolved (libraries[].gex_fastqs or "
+            "libraries[].gex_prefix under paths.fastq_dir)"
+        )
+    return [(str(pair.r1), str(pair.r2)) for pair in pairs]
+
+
 def full_audit(args) -> None:
     config_path = Path(args.config).resolve()
     cfg = load_yaml(config_path)
@@ -1946,10 +1994,7 @@ def full_audit(args) -> None:
         pairs = load_fastq_pair_manifest(fastq_manifest_path)
     else:
         fastq_manifest_path = None
-        entry = next(
-            item for item in cfg["libraries"] if item["sublibrary_name"] == library
-        )
-        pairs = resolve_library_pairs(cfg, str(config_path), entry)
+        pairs = resolve_gex_pairs(cfg, config_path, library)
     r2_paths = [pair[1] for pair in pairs]
     reference_dir = Path(args.reference_dir).resolve()
     manifest_path = reference_dir / "reference_manifest.json"
@@ -1970,7 +2015,6 @@ def full_audit(args) -> None:
         library,
         r2_paths,
         contract_mode=args.barcode_contract_mode,
-        sample_well_range=args.sample_wells,
         calibration_start=args.calibration_start,
         calibration_end=args.calibration_end,
     )
@@ -5124,13 +5168,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.add_argument(
         "--barcode-contract-mode",
-        choices=["step1a", "runtime-kit"],
+        choices=list(CONTRACT_MODES),
         default="step1a",
-    )
-    audit.add_argument(
-        "--sample-wells",
-        default="A1-B12",
-        help="Physical Round-1 well range for runtime-kit contracts",
+        help=(
+            "step1a: the barcode layout of the library's GEX Step-1a process "
+            "directory; config: the barcode layout of --config (libraries "
+            "without a Step 1a run). Sample wells come from the layout"
+        ),
     )
     audit.add_argument(
         "--reference-dir",

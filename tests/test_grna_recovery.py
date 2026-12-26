@@ -1,6 +1,7 @@
 """Identity, boundary, layout and molecule-accounting regression tests."""
 
 import copy
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -14,7 +15,22 @@ from scripts.grna_recovery import (
     validate_saved_policy,
     preflight,
 )
-from test_guide_design import configuration, reference, sequence, STEP3, STEP4
+# Sibling test module: tests.<name> under dotted targets (cluster runs),
+# the bare name under discover -s tests (workstation).
+try:
+    from tests.test_guide_design import configuration, reference, sequence, STEP3, STEP4, STEP5
+except ModuleNotFoundError as error:
+    if error.name not in ("tests", "tests.test_guide_design"):
+        raise
+    from test_guide_design import configuration, reference, sequence, STEP3, STEP4, STEP5
+
+# grna_recovery.RecoveryEngine (and Step 3 with recovery on) needs edlib; the
+# AnnData round trip needs anndata. Both are installed in the cluster env
+# splitpipe, not on the workstation.
+NEEDS_EDLIB = unittest.skipUnless(importlib.util.find_spec("edlib"),
+                                  "needs edlib (grna_recovery.RecoveryEngine); runs on the cluster")
+NEEDS_ANNDATA = unittest.skipUnless(importlib.util.find_spec("anndata"),
+                                    "needs anndata; runs on the cluster")
 
 
 class RecoveryTests(unittest.TestCase):
@@ -30,6 +46,7 @@ class RecoveryTests(unittest.TestCase):
         contract = recovery_contract(reference() if table is None else table, cfg)
         return RecoveryEngine(contract, cfg["grna_structure"]["fixed_seq_1"], 2, opts)
 
+    @NEEDS_EDLIB
     def test_layouts_and_loss_are_relative_to_design(self):
         cfg = configuration()
         end = len(cfg["grna_structure"]["fixed_seq_1"])
@@ -56,6 +73,7 @@ class RecoveryTests(unittest.TestCase):
                 damaged = seq[:end] + seq[end + 4 :]
                 self.assertIsNone(engine.match(damaged, "I" * len(damaged))[0])
 
+    @NEEDS_EDLIB
     def test_quality_truncation_and_errors_fail_closed(self):
         cfg = configuration()
         seq = sequence(reference().iloc[0], cfg)
@@ -67,6 +85,7 @@ class RecoveryTests(unittest.TestCase):
         seq = seq[: end + 9] + "N" + seq[end + 10 :]
         self.assertIsNone(engine.match(seq, "I" * len(seq))[0])
 
+    @NEEDS_EDLIB
     def test_foreign_ibar_optional_never_changes_spacer(self):
         cfg = configuration()
         table = reference("TGACTAG")
@@ -85,6 +104,7 @@ class RecoveryTests(unittest.TestCase):
             engine.match(seq, "I" * len(seq), dict(engine.options, ibar_corroboration="require"))[0]
         )
 
+    @NEEDS_EDLIB
     def test_ambiguity_cannot_be_resolved_by_ibar_or_length_floor(self):
         table = reference("TGACTAG")
         extra = table.copy()
@@ -100,6 +120,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(reason, "ambiguous_spacer_or_position")
 
+    @NEEDS_EDLIB
     def test_full_and_short_layouts_are_not_called_physical_damage(self):
         engine = self.engine()
         seq = sequence(reference().iloc[0], configuration())
@@ -107,6 +128,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["recovery_length_state"], "uncertain")
         self.assertIn(0, json.loads(result["recovery_possible_losses"]))
 
+    @NEEDS_EDLIB
     def test_frozen_contract_tamper_and_stale_settings(self):
         engine = self.engine()
         policy = make_policy(engine.contract, engine.options)
@@ -118,6 +140,7 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_saved_policy(policy, engine.contract, dict(engine.options, min_quality=20))
 
+    @NEEDS_EDLIB
     def test_insufficient_pilot_does_not_enable(self):
         engine = self.engine()
         cfg = configuration()
@@ -125,6 +148,7 @@ class RecoveryTests(unittest.TestCase):
         p = preflight([], engine.contract, cfg, opts)
         self.assertFalse(p["effective"]["enabled"])
 
+    @NEEDS_EDLIB
     def test_original_endpoint_negative_controls_are_actually_evaluated(self):
         cfg = configuration()
         table = reference("TGACTAG")
@@ -176,6 +200,7 @@ class RecoveryTests(unittest.TestCase):
 
 
 class RecoveryWorkflowTests(unittest.TestCase):
+    @NEEDS_EDLIB
     def test_cli_off_audit_manual_and_unvalidated_auto(self):
         import subprocess
         import sys
@@ -299,10 +324,10 @@ class RecoverySourceTests(unittest.TestCase):
 
 
 class RecoveryAnnDataTests(unittest.TestCase):
+    @NEEDS_ANNDATA
     def test_provenance_roundtrip_preserves_expression(self):
         import anndata as ad
         import numpy as np
-        from test_guide_design import STEP5
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -327,7 +352,11 @@ class RecoveryAnnDataTests(unittest.TestCase):
                 var=pd.DataFrame(index=pd.Index(["g1", "g2"], dtype=object)),
             )
             STEP5.attach_recovery_metadata(data, root, [{"sublibrary_name": "L1"}])
-            data.write_h5ad(root / "test.h5ad")
+            # The writer Step 5 uses: object strings through guide_anndata.plain_strings
+            # and no conversion, so anndata 0.12 (env splitpipe) never sees a pandas
+            # string array under pandas 3.
+            STEP5.guide_anndata.plain_strings(data)
+            data.write_h5ad(root / "test.h5ad", convert_strings_to_categoricals=False)
             saved = ad.read_h5ad(root / "test.h5ad")
             np.testing.assert_array_equal(saved.X, counts)
             self.assertEqual(saved.obs.dedicated_recovery_umi_shortened_only.tolist(), [2, 0])

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Step 1b: Combine GEX sublibraries (run AFTER step1a array completes)
+# Step 1b: Combine GEX sublibraries natively (run AFTER step1a array completes)
 # ==============================================================================
 # Submit via submit_pipeline.sh (recommended), or manually:
 #   qsub -hold_jid csm_step1a_gex submit/submit_step1b_gex_combine.sh
@@ -53,67 +53,23 @@ echo "  Step 1b: Combine GEX Sublibraries"
 echo "  Host: $(hostname)"
 echo "  Date: $(date)"
 echo "  Job:  ${JOB_ID:-local}"
+echo "  Cores: ${NSLOTS:-4} (combine is one process; the slots hold its memory)"
 echo "=========================================="
 
-# Read config
-SPLITPIPE_DIR=$(python3 -c "import yaml; cfg=yaml.safe_load(open('${CONFIG}')); print(cfg['paths']['splitpipe_dir'])")
+# Every route (STAR unique, STAR fractional, kallisto) is combined natively by
+# combine_kallisto_gex.py, which validates each library's sealed Step 1a
+# completion (gex_alignment.validate_completion) and refuses legacy (Parse-made)
+# or mixed output directories. No Parse code is used.
 OUTPUT_DIR=$(python3 -c "import yaml; cfg=yaml.safe_load(open('${CONFIG}')); print(cfg['paths']['output_dir'])")
-SPLITPIPE="${SPLITPIPE_DIR}/split-pipe"
-
-# Build list of sublibrary output directories
-SUBLIB_DIRS=$(python3 -c "
-import yaml, os
-with open('${CONFIG}') as f:
-    cfg = yaml.safe_load(f)
-out = cfg['paths']['output_dir']
-existing = cfg.get('gex_decontamination', {}).get('existing_alignment', {})
-if existing.get('enabled', False):
-    template = existing.get('sandbox_output_dir_template', '{output_dir}/gex_{library}_v1_4')
-    dirs = [template.format(output_dir=out, library=lib['sublibrary_name']) for lib in cfg['libraries']]
-else:
-    dirs = [os.path.join(out, f\"gex_{lib['sublibrary_name']}\") for lib in cfg['libraries']]
-print(' '.join(dirs))
-")
-
 COMB_OUT="${OUTPUT_DIR}/gex_combined"
-
-echo "Sublibraries: ${SUBLIB_DIRS}"
 echo "Output:       ${COMB_OUT}"
 echo ""
-
-# Verify all sublibrary outputs exist
-for d in ${SUBLIB_DIRS}; do
-    if [[ ! -d "$d" ]]; then
-        echo "ERROR: Sublibrary output not found: $d"
-        echo "Ensure Step 1a array job completed successfully."
-        exit 1
-    fi
-done
 
 # Fail before combine when an enabled Step 1a filter run is incomplete or was
 # generated from a different guide reference.
 python3 "${SCRIPTS_DIR}/validate_gex_filter_manifests.py" --config "${CONFIG}"
 
-GEX_ALIGNMENT_BACKEND=$(python3 "${SCRIPTS_DIR}/gex_alignment.py" --config "${CONFIG}")
-GEX_SHARED_COUNTER=$(python3 "${SCRIPTS_DIR}/gex_alignment.py" --config "${CONFIG}" --field shared_counter)
-if [[ "${GEX_SHARED_COUNTER}" == "true" ]]; then
-    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-    python3 "${SCRIPTS_DIR}/combine_kallisto_gex.py" --config "${CONFIG}"
-    echo "Step 1b ${GEX_ALIGNMENT_BACKEND} sparse combine complete: $(date)"
-    exit 0
-fi
-
-# Execute the custom python wrapper that patches split-pipe's list-index bug at runtime
-python3 "${SCRIPTS_DIR}/gex_alignment.py" --config "${CONFIG}" --validate-star-policies
-python3 "${SCRIPTS_DIR}/splitpipe_wrapper.py" \
-    --wrapper_config "${CONFIG}" \
-    --wrapper_splitpipe_dir "${SPLITPIPE_DIR}" \
-    --mode comb \
-    --sublibraries ${SUBLIB_DIRS} \
-    --output_dir "${COMB_OUT}" \
-    --nthreads "${NSLOTS:-4}" \
-    --save_anndata
-python3 "${SCRIPTS_DIR}/gex_alignment.py" --config "${CONFIG}" --write-star-combined-policy
+python3 "${SCRIPTS_DIR}/combine_kallisto_gex.py" --config "${CONFIG}"
 
 echo ""
 echo "Step 1b complete: $(date)"

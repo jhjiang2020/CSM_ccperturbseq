@@ -16,7 +16,21 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRIT
 : "${SGE_TASK_ID:?Run as an array}"
 libraries=(C1 C2 T1 T2);library="${libraries[$((SGE_TASK_ID-1))]}"
 trap 'status=$?;if ((status != 0));then echo "exit=$status" > "${RUN_DIR}/_FAILED.${SGE_TASK_ID}";fi' EXIT
-eval "$("${HOME}/my-conda/condabin/conda" shell.bash hook)";conda activate splitpipe
+# gex_guide_seed_scan runs exactly two threads (R1 Aho-Corasick scan plus the
+# synchronized R2 decoder); '-pe smp 2' reserves them. Refuse a smaller grant.
+seed_scan_threads=2
+slots="${NSLOTS:?UGER did not provide NSLOTS}"
+if ((slots < seed_scan_threads)); then
+  echo "ERROR: gex_guide_seed_scan needs ${seed_scan_threads} slots, NSLOTS=${slots} (-pe smp in submit/submit_gex_invalid_guides.sh)" >&2; exit 2
+fi
+# Environment: environment.conda_prefix/conda_env of config.yaml, no personal fallback.
+config_value() {
+  sed -n "s/^ *$1: *\"\{0,1\}\([^\"#]*\)\"\{0,1\}.*/\1/p" "${PROJECT_ROOT}/config.yaml" | head -1 | sed 's/ *$//; s:/*$::'
+}
+conda_prefix="$(config_value conda_prefix)";conda_env="$(config_value conda_env)"
+[[ -n "${conda_prefix}" && -n "${conda_env}" && -x "${conda_prefix}/condabin/conda" ]] || {
+  echo "ERROR: environment.conda_prefix/conda_env in ${PROJECT_ROOT}/config.yaml do not name a conda installation and environment" >&2; exit 2; }
+eval "$("${conda_prefix}/condabin/conda" shell.bash hook)";conda activate "${conda_env}"
 cd "${PROJECT_ROOT}"
 out="${RUN_DIR}/${library}";mkdir -p "${out}"
 python -B scripts/qc_gex_invalid_guides.py --mode prepare --config config.yaml --output "${RUN_DIR}" --library "${library}" > "${out}/fastq_paths.txt"

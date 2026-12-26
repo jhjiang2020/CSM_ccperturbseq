@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Inventory and seal a fresh shared kallisto tools prefix after runtime checks.
 
-The production Parse prefix is inspected, never changed. The companion prefix
-is versioned; reruns cannot overwrite a completed publication.
+The production pipeline prefix is inspected, never changed. The companion
+prefix is versioned; reruns cannot overwrite a completed publication.
+
+The native pipeline needs no Parse package: the inventory checks the Python
+modules it imports and the executables it runs (STAR, samtools, pigz), resolved
+on the job's PATH as the pipeline resolves them.
 """
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ import grp
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -32,6 +37,40 @@ def command(*parts):
         return subprocess.check_output(list(map(str, parts)), text=True, stderr=subprocess.STDOUT).strip()
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f'{parts[0]} failed: {exc.output}') from exc
+
+
+# Python modules the native pipeline imports, and the executables it runs
+# (scripts/gex_star.py: STAR and samtools; scripts/fastq_inputs.py: pigz).
+RUNTIME_MODULES = ('edlib', 'pandas', 'pysam', 'scipy', 'anndata', 'yaml')
+RUNTIME_EXECUTABLES = (('STAR', '--version'), ('samtools', '--version'), ('pigz', '--version'))
+
+
+def check_executables(executables=RUNTIME_EXECUTABLES, path=None):
+    """Resolve each executable on PATH and record its path, version and hash.
+
+    Raises RuntimeError naming every executable that is missing or whose
+    version query fails.
+    """
+    found, problems = {}, []
+    for name, flag in executables:
+        location = shutil.which(name, path=path)
+        if location is None:
+            problems.append(f'{name} is not on PATH')
+            continue
+        try:
+            version = command(location, flag)
+        except (RuntimeError, OSError) as exc:
+            problems.append(f'{name} ({location}) {flag} failed: {exc}')
+            continue
+        lines = version.splitlines()
+        found[name] = dict(path=location, version=lines[0].strip() if lines else '',
+                           sha256=digest(location))
+    if problems:
+        raise RuntimeError(
+            'The pipeline environment lacks required executables: ' + '; '.join(problems)
+            + '. Put the production prefix bin directory (CSM_PRODUCTION_PREFIX/bin) first '
+            'on PATH or install the tools there (submit/submit_shared_kallisto_environment.sh)')
+    return found
 
 
 def write_json(path, payload):
@@ -91,8 +130,9 @@ def main():
     pending = prefix / 'csm_shared_kallisto.pending.json'
     if not args.verify_and_seal:
         import importlib.metadata as metadata
-        for module in ('edlib', 'pandas', 'pysam', 'scipy', 'anndata', 'splitpipe', 'yaml'):
+        for module in RUNTIME_MODULES:
             __import__(module)
+        native_tools = check_executables()
         kallisto = command(prefix / 'bin/kallisto', 'version')
         bustools = command(prefix / 'bin/bustools', 'version')
         # kb-python 0.29.5 intentionally exits 1 for `info` and bare --help.
@@ -110,13 +150,15 @@ def main():
             owner_uid=os.getuid(), group=args.group, job_id=os.environ.get('JOB_ID'),
             created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             python=sys.version, kallisto=kallisto, bustools=bustools, kb=kb,
+            native_tools=native_tools,
             production_packages={name: metadata.version(name) for name in ('pandas','scipy','anndata','pysam','edlib','pyyaml')},
             artifacts=artifacts,
             binaries={name: digest(prefix / 'bin' / name) for name in ('kallisto','bustools','kb')},
             tests={'log': str(args.record_dir / 'runtime-tests.log'),
                    'sha256': digest(args.record_dir / 'runtime-tests.log'), 'passed': True},
             runtime_source_sha256={name: digest(args.project_dir / 'scripts' / name) for name in (
-                'run_kallisto_gex.py','kallisto_umi.py','kallisto_count_parallel.py','gex_alignment.py')})
+                'run_kallisto_gex.py','kallisto_umi.py','kallisto_count_parallel.py','gex_alignment.py',
+                'gex_star.py','fastq_inputs.py')})
         write_json(pending, payload)
         print('Inventory created; awaiting permission audit')
         return

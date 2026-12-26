@@ -32,8 +32,8 @@ for their output semantics and read-layout requirements.
 | `paths.output_dir` | All processing stages | New writable output root for this parameter set. |
 | `paths.log_dir` | Launcher/workers | Writable scheduler log directory. |
 | `libraries[].sublibrary_name` | All stages | Unique stable identifier for a paired GEX/dedicated-guide sublibrary. |
-| `libraries[].gex_prefix` | Step 1a | Unambiguous substring/glob in conventional paired GEX filenames. |
-| `libraries[].grna_prefix` | Step 2 | Dedicated-guide FASTQ identifier. |
+| `libraries[].gex_prefix` | Step 1a | Literal FASTQ name prefix of the GEX library, matched as a whole token (not a glob). |
+| `libraries[].grna_prefix` | Step 2 | The same for the dedicated-guide library; leave it out for a GEX-only sublibrary. |
 | `libraries[].sample_name` | Steps 1/5 | Biological sample label; equal labels pool sublibraries in Step 1b. |
 
 Use absolute production paths, particularly in copied configs passed to compute
@@ -49,11 +49,20 @@ Generate the Parse reference **directly with split-pipe**, outside this pipeline
 or reuse the shared lab directory. The current config uses one directory for
 Parse metadata and the STAR index; see the [current layout and future separation](INSTALLATION.md#future-separation-of-parse-metadata-and-star-index).
 
-The Step 1a shell worker searches
-`*<gex_prefix>*_R1_*fastq.gz` and matching R2 names. It accepts multiple lanes,
-but the broad glob can overmatch: choose specific prefixes, keep paired lane
-names/counts consistent, and inspect the printed file list. Explicit FASTQ-pair
-options in QC resolvers do not override that shell worker. Keep `libraries`
+Step 1a, Step 2 and the layout check resolve FASTQs with one rule. GEX: R1
+files whose names end in `fastq.gz` anywhere under `paths.fastq_dir`
+(sub-directories included); gRNA: R1 files whose names end in `.fastq.gz`
+directly in `paths.fastq_dir`; R2 is the same name with `_R2_`. The prefix is
+a literal string that must occur as a whole token, so `S1` never picks up
+`S10` (an ambiguous prefix is an error that lists the extra files). A leading
+or trailing `*` (written by v2.1 configs, whose search was `*<prefix>*`) is
+ignored with one notice line; any other wildcard, whitespace or `/` is an
+error naming the key. The value as written is what the run's identities
+record, so keep it unchanged for an existing output directory. To list the
+files yourself, use `libraries[].gex_fastqs` / `grna_fastqs`
+(`[{r1: ..., r2: ...}]`). A sublibrary that names a `grna_prefix` must have
+its guide FASTQs, even when only the GEX arm runs (an early catch of a wrong
+prefix): for a GEX-only sublibrary leave `grna_prefix` out. Keep `libraries`
 order unchanged after counting: Step 1b's sample-local suffixes (`__s1`, etc.)
 and Step 5's sublibrary mapping depend on that order.
 
@@ -164,6 +173,7 @@ gex_alignment:
     reference_dir: references/kallisto_GRCh38
     strand: forward
     cell_umi_threshold: null
+    max_genes_per_molecule: 1000
 ```
 
 | Key under `gex_alignment.kallisto` | Default | Meaning |
@@ -171,7 +181,8 @@ gex_alignment:
 | `executable` | `kallisto` | Executable on production PATH or an explicit path into a separate tools environment. |
 | `reference_dir` | Required | Reference directory with the repository builder's validated manifest and index. |
 | `strand` | `forward` | `forward`, `reverse` or `unstranded`, according to the assay. |
-| `cell_umi_threshold` | `null` | Initialized Parse automatic cell calling; a positive number explicitly fixes the cutoff. |
+| `cell_umi_threshold` | `null` | Initialized Parse automatic cell calling; a positive number explicitly fixes the cutoff. Now `cell_calling.cell_umi_threshold` ([MIGRATING_TO_V3.md](MIGRATING_TO_V3.md)). A fixed threshold declares no cell bound: declare `libraries[].loaded_cells` with it, or check B4 is `insufficient` in every library and Step 5 stops unless `auto_detect.allow_small_input`. |
+| `max_genes_per_molecule` | `1000` (`0` under `grna_matching.compat: v2_1`) | Gene cap of the fractional route: a molecule with more candidate genes is written to no gene. `0` turns the cap off; any other value must be a whole number of at least 1. See [the gene cap](#kallisto-fractional-gene-cap) below. |
 
 For rgupta users, the [shared GRCh38 setup](INSTALLATION.md#shared-grch38-kallisto-reference)
 provides exact production-environment, executable and reference paths. The
@@ -196,6 +207,50 @@ Step 1b/5. `output_level: both` is the convenient choice when colleagues need
 gene-based QC plus transcript exploration. Kallisto does not create the genomic
 BAM required by coordinate-specific STAR QC. See [the backend guide](KALLISTO_BACKEND.md)
 for collision resolution, family membership, QC and completion contracts.
+
+### Kallisto fractional gene cap
+
+`gex_alignment.kallisto.max_genes_per_molecule` (default `1000`) applies only to
+kallisto with `gene_assignment: fractional`; STAR routes and kallisto `unique`
+are never capped. A molecule whose candidate-gene set has **more than** this many
+genes is written to no gene: it gets no matrix entry and no row in
+`process/tscp_assignment.csv.gz`. A molecule with exactly that many genes is kept,
+so the smallest share written is 1/1000. Such molecules match the nascent
+(intronic) targets of thousands of genes at once; on one OPS-B lane they are
+**0.37 % of the molecules** but made 78 % of the assignment rows, and the cap
+removes about three quarters of the matrix entries.
+
+What changes with the default cap, measured on one OPS-B lane
+([UGER_RESOURCES.md](UGER_RESOURCES.md) has the resource figures):
+
+- `tscp_count` and the cell call **do not change**: a capped molecule still counts
+  in its barcode's `tscp_count` and read support (`mread_count`). The new column
+  `tscp_capped` (next to `tscp_count` in `aw_uf_bc_counts.csv` and every
+  `cell_metadata.csv` / `obs`) holds the capped molecules per barcode, so the
+  matrix row sum (`matrix_count`) equals `tscp_count - tscp_capped` up to float
+  roundoff (for example 889.9999999999999 for 890).
+- Gene counts in called cells fall by **about 0.3 % in total**; long genes
+  (for example CNTNAP2, DMD, CTNNA3) lose **2-5 %**, and **about 100 genes** whose
+  counts in called cells were only these tiny shares become zero.
+- `process/kallisto_qc.json` records `max_genes_per_molecule`, `capped_molecules`,
+  `capped_molecules_in_tscp`, `capped_molecule_share` and `assignment_rows`; the
+  Step 1a and Step 1b h5ad products record the cap and their capped-molecule count in
+  `uns["gex_quantification"]`. The final Step 5 AnnData carries the per-cell
+  `tscp_capped` in `obs` (its sum is the capped-molecule count) and the cap value in
+  `uns["ccperturbseq_pipeline"]["gex_max_genes_per_molecule"]` (0 when no cap is in
+  force: STAR routes and kallisto `unique`).
+
+Turn the cap off with `max_genes_per_molecule: 0`. Off reproduces the uncapped
+route byte for byte, but it needs the **larger resource request** of the uncapped
+route (about 190 G summed virtual memory and 300 GB of node scratch per lane;
+see [UGER_RESOURCES.md](UGER_RESOURCES.md)). Configs with
+`grna_matching.compat: v2_1` (parity/compat form) are off unless the key is set;
+an explicit value always wins, which is why the templates leave the key commented.
+Any other value must be a whole number of at least 1; negative numbers,
+fractions, strings and `null` stop at config validation. The value is part of the
+settings identity, so a run with a different cap needs a new `paths.output_dir`.
+A library in which every counted molecule is capped has no gene-resolved molecule:
+Step 1a stops with a message that names the cap and the number of capped molecules.
 
 ## Step 1a/1c: GEX gRNA decontamination
 
@@ -244,6 +299,44 @@ reads that cannot reveal the iBAR. Full policies and manifest fields are in the
 implementation and the existing gRNA traversal share an abundance condition,
 but are not interchangeable algorithms. GEX read-support cutoffs come from
 initialized Parse molecule parameters, not `guide_assignment.min_reads_per_umi`.
+
+## Pairing checks A8b and B4 (`auto_detect`)
+
+Checks A8b (Step 2) and B4 (Step 5) test that the GEX arm and the guide arm of
+each library come from the same cells; see the
+[pairing test](AUTO_DETECTION.md#the-pairing-test-a8b-and-b4). Both use the
+library's cell bound, the number cell calling uses (`libraries[].loaded_cells`
+or `cell_calling.loaded_cells_per_sublibrary`, or
+`cell_calling.expected_cells_per_sublibrary` /
+`cell_calling.max_cells_per_sublibrary`); without one they cannot decide.
+
+| Key | Scope and default |
+| --- | --- |
+| `auto_detect.pairing_alpha` | `0.001`; error rate of the pairing test, shared by its two guide sets (evidence level ln(2 / alpha)); comparisons with the other libraries of the run are judged at alpha / (2 × number of comparisons). A probability above 0 and at most 0.05; other values are refused. |
+| `auto_detect.min_arm_concordance`, `warn_arm_concordance` | Retired (old A8b share levels, 0.3 and 0.5). Still accepted and recorded; one notice per key when set; they decide nothing and their order is not checked. A value is still range-checked (a fraction between 0 and 1); an out-of-range value is a config error. |
+| `auto_detect.min_overlap_fraction`, `min_arm_overlap`, `min_arm_overlap_barcodes` | Retired (old B4 share levels and ranked-barcode floor, 0.3, 0.5 and 100). Still accepted and recorded; one notice per key when set; they decide nothing. A value is still range-checked (fractions between 0 and 1, the floor an integer of at least 0); an out-of-range value is a config error. |
+| `auto_detect.allow_small_input` | `false`; with `true` an `insufficient` B4 result is a warning instead of a stop. An `insufficient` A8b result is always a warning. |
+| `auto_detect.on_mismatch` | `error`; `warn` lets an A8b error through and records the override, as for every A check. B4 is not affected. |
+
+## Guide-layout checks A10-A15 (`auto_detect`)
+
+Step 2 runs Step 3's own extraction and matching on a sample of guide reads with
+the configured `grna_structure` and with the alternatives the reads suggest
+([guide-layout checks](AUTO_DETECTION.md#a10-a15--guide-layout-step-2-only)).
+The loss of the configured layout is the smaller of its relative losses in
+usable and in exact reads against the best measured layout.
+
+| Key | Scope and default |
+| --- | --- |
+| `auto_detect.guide_layout_stop_loss` | `0.5`; a loss at least this stops the run (with 100 reads recovered on each measure). 0.5 means a measured layout at least doubles both measures; a smaller value is stricter (for example 0.25); `1` means the measured loss never stops a run. A number from 0.01 to 1; other values are refused. A loss from 1 % is always a warning. |
+| `auto_detect.on_mismatch` | `warn` turns every guide-layout stop into a warning and records it, as for every A check. |
+| `auto_detect.allow_small_input` | `true` lets an `insufficient` result through (fewer than 100 sampled reads carry the TSO). |
+
+Step 1a also runs the part that needs no reads (A10 against `paths.grna_reference`,
+nested spacer pairs, tolerance keys below Step 3's default); an A10 error stops it
+unless `on_mismatch: warn`. A fixed `cell_calling.cell_umi_threshold` with no
+declared cell bound gives one warning at the start of Step 1a: the pairing check
+B4 at Step 5 then stops unless `libraries[].loaded_cells` is declared.
 
 ## Resources and output
 

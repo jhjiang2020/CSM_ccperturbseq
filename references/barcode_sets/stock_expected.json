@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "parse_version": "1.6.4",
+  "description": "Row count and table_sha256 of the Parse split-pipe stock barcode sets after the T/R/L stype filter. Hashes only, no sequences.",
+  "sets": {
+    "parse-R3_v3": {
+      "rows": 96,
+      "table_sha256": "6319b7b999a0c1682c95ef7ce3fedea5f92e142b5a2e85fdc3ba21b336793b9a"
+    },
+    "parse-n141_R1_v3_8": {
+      "rows": 96,
+      "table_sha256": "967a247ba0deebfcf58cc6f6628c1665fc3d73736ac2557128af1cb52056079b"
+    },
+    "parse-n198_v5": {
+      "rows": 192,
+      "table_sha256": "0ae4aab5a773281d16f8968156fdffeb366e4fbb7bebc23490a7ce9f5e7fdf2b"
+    },
+    "parse-n24_v4": {
+      "rows": 24,
+      "table_sha256": "fea71a196efaa748cbb4670d78f5fd3641ca70f48b60234f74cd095a72b3d7b1"
+    },
+    "parse-n302_R1_v3_8": {
+      "rows": 192,
+      "table_sha256": "f3c49e92459fcd7556fb309e32986811d61301bd73408aecc3bb3e46449c9c9b"
+    },
+    "parse-n38_R1_v3_8": {
+      "rows": 24,
+      "table_sha256": "8c13e5cbafde3071966b9574da53ba1e068caa1e7ba0cb8ef78c3b7792db156e"
+    },
+    "parse-n99_v5": {
+      "rows": 96,
+      "table_sha256": "9fa2099e42a408e0834444a9f3f078bf460e93d3154e8e4e86130bb7e9624541"
+    },
+    "parse-r2_megaPlus": {
+      "rows": 192,
+      "table_sha256": "d0a94b62cd02e9a8939fa7b6892bd880099df004ada7e6ad692579993cc5350c"
+    },
+    "parse-r3_megaPlus": {
+      "rows": 192,
+      "table_sha256": "07cbfb317b15f6ade3c21a58e6edeb965b3a3a61818027eb255d5023d5dd6ea9"
+    },
+    "parse-v1": {
+      "rows": 96,
+      "table_sha256": "2365acb2011f0812b7c62890a118439413424c6699a777e674f5aa4c9f43860d"
+    },
+    "parse-v2": {
+      "rows": 96,
+      "table_sha256": "b0e44891a57c87bd5d656aa85ebdaea5f70d4badfbed195a4a0529be0e1291e6"
+    }
+  }
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Joint raw-UMI audit of abnormal guides from dedicated gRNA and GEX reads.
 
-This diagnostic preserves production files. It recomputes directional UMI
-clusters in affected guide units and compares dedicated-only, added normal GEX,
+This diagnostic preserves production files. It recomputes UMI clusters with
+the shared guide collapse (scripts/guide_umi.py) in affected guide units and compares dedicated-only, added normal GEX,
 and added normal plus invalid-length GEX evidence. Inferred partners are an
 explicit rescue pool in addition to unassigned cells.
 """
@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pandas as pd
 import yaml
-from qc_grna_invalid_constructs import load_step4, morphology
+from qc_grna_invalid_constructs import (library_cells, morphology, require_single_read_detection,
+                                        umi_cluster_map)
 from qc_grna_spacer_lengths import StructureScanner
 
 POLICIES=('production_structure','exact_anchors_q30','intact_hq')
@@ -38,7 +39,7 @@ def add_invalid(counter, attributes, umi, spacer, designed, hq, source):
     a['sources'][source]+=1
 
 
-def joint_clusters(invalid, valid, overlap, gex_normal, gex_invalid, attrs, gex_attrs, cluster_map, max_edits=1,min_reads=1):
+def joint_clusters(invalid, valid, overlap, gex_normal, gex_invalid, attrs, gex_attrs, cluster_map=umi_cluster_map, max_edits=1,min_reads=1):
     counts=Counter(invalid)+Counter(valid)+Counter(gex_normal)+Counter(gex_invalid)
     counts.subtract(overlap)
     counts={u:n for u,n in counts.items() if n>=min_reads}
@@ -58,15 +59,13 @@ def joint_clusters(invalid, valid, overlap, gex_normal, gex_invalid, attrs, gex_
 
 
 def run(a):
-    cfg=yaml.safe_load(a.config.read_text()); root=Path(cfg['paths']['output_dir'])
+    cfg=yaml.safe_load(a.config.read_text())
+    min_reads=require_single_read_detection(cfg,'qc_grna_invalid_union.py')
+    root=Path(cfg['paths']['output_dir'])
     out=a.output/a.library; out.mkdir(parents=True,exist_ok=False)
     libraries={r['sublibrary_name']:(i,r) for i,r in enumerate(cfg['libraries'])}
     index,lib=libraries[a.library]; prefix=str(index)+'_'
-    order=[r['sublibrary_name'] for r in cfg['libraries'] if r['sample_name']==lib['sample_name']]
-    suffix='__s'+str(order.index(a.library)+1)
-    metadata=pd.read_csv(root/'gex_combined'/lib['sample_name']/'DGE_filtered/cell_metadata.csv')
-    metadata=metadata[metadata['bc_wells'].str.endswith(suffix)&metadata['species'].eq('hg38')].copy()
-    metadata['base_barcode']=metadata['bc_wells'].str[:-len(suffix)]
+    metadata=library_cells(cfg,a.library,root)
     metadata['bc_wells']=prefix+metadata['base_barcode']; good=set(metadata['base_barcode'])
     assignments=pd.read_csv(root/'grna_assignment/grna_cell_assignment.csv',keep_default_na=False)
     assignments=assignments[assignments['bc_wells'].isin(metadata['bc_wells'])]
@@ -145,11 +144,12 @@ def run(a):
             if key not in affected:continue
             valid[key][r['umi']]+=1
             overlap[key][r['umi']]+=invalid_identity==(key,r['umi'])
-    step4=load_step4();unit_rows=[];calls=[];partner_rows=[];molecules=[];additional_pairs=[]
+    unit_rows=[];calls=[];partner_rows=[];molecules=[];additional_pairs=[]
     reconstruction=[]
     for key in sorted(affected):
-        raw={u:n for u,n in valid[key].items() if n>=cfg['guide_assignment'].get('min_reads_per_umi',1)}
-        n=len(set(step4._directional_umi_cluster_map(raw,max_edits=cfg['guide_assignment'].get('max_umi_edits',1)).values()))
+        # Every collapsed UMI, as the ledger's umi_count counts them (B2C 4.1).
+        raw={u:n for u,n in valid[key].items() if n>=min_reads}
+        n=len(set(umi_cluster_map(raw,max_edits=cfg['guide_assignment'].get('max_umi_edits',1)).values()))
         if n!=base_units[key]:
             reconstruction.append(dict(bc_wells=key[0],position=key[1],ibar=key[2],
                 production_umis=base_units[key],reconstructed_umis=n))
@@ -164,8 +164,8 @@ def run(a):
             gi=ginvalid[key] if variant=='plus_gex_all' else exact_invalid[key] if variant=='plus_gex_exact_barcodes' else Counter()
             ga=gattrs[key] if variant=='plus_gex_all' else exact_attrs[key] if variant=='plus_gex_exact_barcodes' else {}
             clusters=joint_clusters(invalid[key],valid[key],overlap[key],gn,gi,attrs[key],ga,
-                    step4._directional_umi_cluster_map,cfg['guide_assignment'].get('max_umi_edits',1),
-                    cfg['guide_assignment'].get('min_reads_per_umi',1))
+                    umi_cluster_map,cfg['guide_assignment'].get('max_umi_edits',1),
+                    min_reads)
             counts=Counter()
             for representative,c in clusters.items():
                 canonical=bool(c['baseline_reads'] or c['gex_normal_reads'])

@@ -36,12 +36,54 @@ def load(path, name):
     return module
 
 
+def _pipeline_config():
+    try:
+        import scripts.pipeline_config as module
+    except ModuleNotFoundError as error:
+        if error.name not in ("scripts", "scripts.pipeline_config"):
+            raise
+        import pipeline_config as module
+    return module
+
+
+def library_sample_label(cfg, library):
+    """The `sample_name` label Step 4's stream functions write for `library`.
+
+    Read through `pipeline_config.library_samples` (DESIGN.md section 9), so a
+    v3 layout config, whose libraries carry no `sample_name`, works. Only a
+    label: Step 4 replaces it with the per-cell sample of the layout. A
+    library with several samples gets "" (as the contamination audit passes).
+    """
+    samples = _pipeline_config().library_samples(cfg, library)
+    return samples[0] if len(samples) == 1 else ""
+
+
+def matcher_spacers(ref, compat):
+    """Reference rows the Step 3 legacy spacer matcher holds (B2C section 4.2).
+
+    Every (grna_name, grna_seq) pair by default, so a guide name that carries
+    two spacers is found by either; under `grna_matching.compat: v2_1` only
+    the first spacer of each name, the v2.1 rule. Same rule as
+    `scripts/03_match_grna_ibar.py` main().
+    """
+    if compat:
+        return ref.drop_duplicates("grna_name")
+    return ref.drop_duplicates(["grna_name", "grna_seq"])
+
+
 def worker_config(cfg, ref):
+    """Step 3 worker configuration of the legacy matcher for `ref`.
+
+    Follows the current matcher rules by default (every spacer held; an
+    exact designed iBAR never overridden) and the v2.1 rules under
+    `grna_matching.compat: v2_1` (read with `pipeline_config.guide_options`).
+    """
     s = cfg["grna_structure"]
     m = cfg["grna_matching"]
+    compat = _pipeline_config().guide_options(cfg)["grna_matching_compat"]
     seq_names = defaultdict(list)
     perguide = defaultdict(list)
-    for row in ref.drop_duplicates("grna_name").to_dict("records"):
+    for row in matcher_spacers(ref, compat).to_dict("records"):
         seq_names[row["grna_seq"]].append(row["grna_name"])
     unique = list(seq_names)
     ibars = list(ref.ibar_seq.unique())
@@ -79,6 +121,7 @@ def worker_config(cfg, ref):
         grna_name_to_position={r["grna_name"]: int(r["position"]) for r in rows},
         single_guide_mode=False,
         save_failed_reads=False,
+        grna_matching_compat=compat,
     )
 
 
@@ -199,7 +242,7 @@ def run(args):
     )
     good = set(meta.base_barcode)
     index = [l["sublibrary_name"] for l in cfg["libraries"]].index(args.library)
-    sample = cfg["libraries"][index]["sample_name"]
+    sample = library_sample_label(cfg, args.library)
     step3 = load(root / "scripts/03_match_grna_ibar.py", "bench_main_step3")
     step4 = load(root / "scripts/04_assign_grna_to_cells.py", "bench_step4")
     columns = step3.OUTPUT_COLS + RECOVERY_COLUMNS

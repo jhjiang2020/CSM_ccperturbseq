@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 from qc_grna_5prime_audit import classify,exact_observation
+from benchmark_grna_recovery import _pipeline_config,matcher_spacers
 
 
 def run():
@@ -21,8 +22,11 @@ def run():
     refs=list(csv.DictReader((root/'references/grna_ibar_reference.csv').open()))
     spec=importlib.util.spec_from_file_location('mapper',root/'scripts/03_match_grna_ibar.py')
     mapper=importlib.util.module_from_spec(spec);spec.loader.exec_module(mapper)
-    unique=list(dict.fromkeys(r['grna_seq'] for r in refs));seq_names=defaultdict(list)
-    for r in refs:
+    # Step 3 matcher rules: current by default, v2.1 under grna_matching.compat.
+    compat=_pipeline_config().guide_options(cfg)['grna_matching_compat']
+    held=matcher_spacers(pd.DataFrame(refs),compat).to_dict('records')
+    unique=list(dict.fromkeys(r['grna_seq'] for r in held));seq_names=defaultdict(list)
+    for r in held:
         if r['grna_name'] not in seq_names[unique.index(r['grna_seq'])]:seq_names[unique.index(r['grna_seq'])].append(r['grna_name'])
     perguide=defaultdict(list)
     for r in refs:
@@ -34,7 +38,8 @@ def run():
         seq_id_to_names=seq_names,ibar_seqs=ibars,ibar_names=ibars,
         combined_lookup={(r['grna_seq'],r['ibar_seq']):(r['grna_name'],r['target_gene'],r['pair_id'],r['target_combo']) for r in refs},
         ref_grna_to_target={r['grna_name']:r['target_gene'] for r in refs},grna_to_ibars=perguide,
-        grna_name_to_position={r['grna_name']:int(r['position']) for r in refs},single_guide_mode=False,save_failed_reads=True))
+        grna_name_to_position={r['grna_name']:int(r['position']) for r in refs},single_guide_mode=False,save_failed_reads=True,
+        grna_matching_compat=compat))
     patterns=[(str(p),re.compile(s[f'fixed_seq_{st}']+'([ACGT]{7})'+s[f'fixed_seq_{tr}'])) for p,st,tr in ((1,2,4),(2,3,5))]
     lookup=defaultdict(list)
     for r in refs:lookup[r['position'],r['ibar_seq']].append(r)

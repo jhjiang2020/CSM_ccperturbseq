@@ -150,7 +150,11 @@ With `fractional`, compatible evidence for the same exact UMI is intersected.
 Disjoint gene evidence retains independent UMI collisions; evidence compatible
 with multiple existing anchors does not create an additional molecule. UMI
 correction then operates within the remaining candidate-gene sets. Each
-collapsed molecule contributes `1 / number_of_candidate_genes` to each gene.
+collapsed molecule contributes `1 / number_of_candidate_genes` to each gene,
+unless it has more candidate genes than `gex_alignment.kallisto.max_genes_per_molecule`
+(default 1000, `0` = off): such a molecule is written to no gene and no
+molecule-table row, but still counts in `tscp_count` and in the per-barcode
+column `tscp_capped` ([the gene cap](CONFIGURATION.md#kallisto-fractional-gene-cap)).
 This adopts the equal-assignment policy used by the Engreitz workflow, with
 the custom Parse-compatible UMI policy; it does not claim bit-identical output
 to `bustools count --mm`. Counts stay floating point through Step 1b and H5AD.
@@ -194,15 +198,17 @@ which Step 5 translates to the existing global library prefixes.
 
 Kallisto H5AD `X` and `layers['counts']` contain unnormalized UMI values; no
 clustering or expression transformation is performed. `tscp_count` and
-`gene_count` describe the internal gene matrix; `matrix_count` and
+`gene_count` describe the internal gene matrix; with the gene cap in force
+`tscp_count` is the matrix row sum plus `tscp_capped` (up to float roundoff), and
+`gene_count` counts the genes of the gene-assigned molecules only; `matrix_count` and
 `matrix_feature_count` describe the selected matrix. Fractional outputs are
 identified in `uns['gex_quantification']`; consumers needing integer counts
 must select the default unique-gene product. Gene-specific downstream analysis
 requires a gene matrix.
 
 Each gene-resolved molecule contributes one total UMI, including fractional
-assignment. Cell calling uses whole-molecule totals, avoiding floating-point
-roundoff at exact cutoffs; individual gene weights remain fractional.
+assignment; so does each capped molecule. Cell calling uses whole-molecule
+totals, avoiding floating-point roundoff at exact cutoffs; individual gene weights remain fractional.
 
 `tscp_assignment.csv` retains Parse's molecule-table columns and adds
 `assignment_weight`. Its `count` is supporting reads, not expression or the

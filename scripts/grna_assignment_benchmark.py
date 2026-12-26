@@ -102,8 +102,31 @@ def prepare(core):
     (core/'prepared/_SUCCESS').touch()
 
 
+# The capture stage is benchmark tooling that still runs the retired Parse
+# preprocessing wrapper (.agents/dev/native_gex_v3/DESIGN.md section 18.1).
+# v3 removed these files (last present in commit 1e65ba9); trees without them
+# stop with the message below instead of failing elsewhere.
+PARSE_CAPTURE_ASSETS = ('scripts/splitpipe_gex_wrapper.py',
+                        'patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch')
+
+
+def require_parse_capture_assets(root=None):
+    """Paths of the retired Parse wrapper and its patch; stop if either is gone."""
+    root = ROOT if root is None else root
+    missing = [name for name in PARSE_CAPTURE_ASSETS if not (Path(root)/name).is_file()]
+    if missing:
+        raise SystemExit(
+            'ERROR: the capture stage of scripts/grna_assignment_benchmark.py runs the '
+            'retired Parse preprocessing wrapper, and these files are missing: '
+            + ', '.join(missing) + '. The native v3 pipeline no longer ships them '
+            '(.agents/dev/native_gex_v3/DESIGN.md section 18.1); restore them from the '
+            'pre-change snapshot or a Parse-enabled checkout to rerun capture.')
+    return tuple(Path(root)/name for name in PARSE_CAPTURE_ASSETS)
+
+
 def capture(core, library):
     """Full Parse preprocessing to scratch; only guide evidence enters benchmark."""
+    wrapper, wrapper_patch = require_parse_capture_assets()
     import yaml
     import pandas as pd
     assert (core/'prepared/_SUCCESS').exists()
@@ -128,18 +151,29 @@ def capture(core, library):
         CSM_GEX_DECONTAM_INPUT_MANIFEST=str(identity),
         CSM_GEX_DECONTAM_HOOK=str(ROOT/'scripts/gex_grna_preprocess_hook.py'),
         CSM_GEX_DECONTAM_RUN_ID=f'assign.{os.environ.get("JOB_ID","local")}.{library}')
-    run([sys.executable,ROOT/'scripts/splitpipe_gex_wrapper.py',
+    run([sys.executable,wrapper,
          '--wrapper_splitpipe_dir',cfg['paths']['splitpipe_dir'],
-         '--wrapper_patch',ROOT/'patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch',
+         '--wrapper_patch',wrapper_patch,
          '--mode','pre','--one_step','--kit',cfg['splitpipe']['kit'],
          '--chemistry',cfg['splitpipe']['chemistry'],'--genome_dir',cfg['paths']['genome_dir'],
          '--fq1',*first,'--fq2',*second,'--output_dir',scratch,
          '--sample',lib['sample_name'],cfg['splitpipe']['sample_wells'],
          '--nthreads',os.environ.get('NSLOTS','1'),'--kit_score_skip'], env=env)
-    # Coordinate identity must agree with the unchanged expression arm.
-    from barcode_contract import _normalize_table
-    old = _normalize_table(pd.read_csv(ROOT/f'output/gex_{library}/process/barcode_data.csv',comment='#'))
-    new = _normalize_table(pd.read_csv(scratch/'process/barcode_data.csv',comment='#'))
+    # Coordinate identity must agree with the unchanged expression arm. Both
+    # process directories are read through the layout API (native
+    # run_definition.json or Parse-made barcode_data.csv + run_proc_def.json).
+    try:
+        import scripts.barcode_contract as barcode_contract
+        import scripts.barcode_layout as barcode_layout
+    except ModuleNotFoundError as error:
+        if error.name not in ('scripts', 'scripts.barcode_contract', 'scripts.barcode_layout'):
+            raise
+        import barcode_contract
+        import barcode_layout
+    old = barcode_contract.contract_table(
+        barcode_layout.layout_from_run_definition(ROOT/f'output/gex_{library}/process', cfg))
+    new = barcode_contract.contract_table(
+        barcode_layout.layout_from_run_definition(scratch/'process', cfg))
     joined = old.merge(new, on=['bc_round','sequence'],suffixes=('_old','_new'),validate='one_to_one')
     assert len(joined)==len(old)
     for col in ['bci','wind','well']:

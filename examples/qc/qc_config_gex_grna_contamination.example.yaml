@@ -46,18 +46,16 @@ gex_grna_contamination_qc:
     read_table_max: 200000
     base_composition_length: 100
 
-  # Correct R2 barcodes as split-pipe does, then estimate PCR-deduplicated
-  # molecule cardinalities for all, TSO, and contaminant subsets. The final
-  # prevalence run must scan every read (sample_fraction=1).
+  # Correct R2 barcodes exactly as GEX Step 1a did, then estimate
+  # PCR-deduplicated molecule cardinalities for all, TSO, and contaminant
+  # subsets. The final prevalence run must scan every read (sample_fraction=1).
   molecule_estimation:
     enabled: true
-    barcode_data_template: "{output_dir}/gex_{library}/process/barcode_data.csv"
-    amplicon_sequence: "NNNNNNNNNN33333333ATGAGGGGTCAG22222222TCCAACCACCTC11111111"
-    barcode_max_mismatches: 2
-    # Match split-pipe v1.6.4's correction calibration sample and threshold.
-    barcode_sample_start: 3000000
-    barcode_sample_end: 4000000
-    perfect_barcode_cell_fraction: 0.92
+    # The library's Step 1a process directory. The barcode layout, decoder
+    # settings and calibration are read from it, so no barcode keys are set
+    # here. (Optional: barcode_max_mismatches 0 or 1 narrows the decoder; it
+    # may never exceed the distance Step 1a decoded with.)
+    process_dir_template: "{output_dir}/gex_{library}/process"
     # 2^18 one-byte registers per sketch; nominal relative SE ~0.20%.
     hll_precision: 18
 
@@ -127,9 +125,10 @@ gex_grna_contamination_qc:
     output_subdir: "alignment_star"
 
   bam_audit:
-    # Optional compatibility cross-check. Default split-pipe BAMs omit
+    # Optional compatibility cross-check on an annotated BAM of a Parse-made
+    # (v2.1) output directory; v3 runs do not write that BAM. Such BAMs omit
     # STAR-unmapped reads, so this cannot estimate raw contamination and is not
-    # a v1.4 release gate.
+    # a release gate.
     enabled: false
     required_for_audit: false
     # Empty means output/gex_<library>/process/barcode_headAligned_anno.bam.
@@ -142,6 +141,7 @@ gex_grna_contamination_qc:
   # Optional post-filter arm. It consumes the Step 1c manifest and compares
   # GEX-derived guide molecules with the ordinary dedicated-guide matches.
   # It remains off until Step 1c has been run in an isolated output namespace.
+  # It requires guide_assignment.min_reads_per_umi: 1 in the pipeline config.
   guide_assignment_impact:
     enabled: false
     step1c_manifest_template: "{output_dir}/gex_grna_identity/manifests/{library}.step1c.complete.json"

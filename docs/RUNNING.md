@@ -123,8 +123,7 @@ worker subsequently activates `environment.conda_env` from your YAML. Keep
 scheduler array, map its task ID to that index explicitly and set `NSLOTS` to
 the number of CPUs allocated to that task. Do not run the loops on a login node.
 
-`scripts/01_run_gex_splitpipe.sh` is a deprecated compatibility entry point that
-executes the UGER master launcher. It is not the portable sequential runner.
+The deprecated `01_run_gex_splitpipe.sh` entry point was removed in v3; native Step 1a is `scripts/run_gex_step1a.py` (see [migrating to v3](MIGRATING_TO_V3.md)).
 Invoking `run_kallisto_gex.py` alone also does not replace Step 1a: it expects
 completed Parse preprocessing and its metadata/evidence contracts.
 

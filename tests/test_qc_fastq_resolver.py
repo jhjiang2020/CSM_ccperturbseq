@@ -5,10 +5,18 @@ from pathlib import Path
 
 from scripts.qc_fastq_resolver import resolve_all_library_pairs
 from scripts.qc_gex_grna_contamination import load_merged_config
-from tests.release_test_helpers import (
-    library_aggregate_case,
-    resolver_generality,
-)
+try:
+    from tests.release_test_helpers import (
+        library_aggregate_case,
+        resolver_generality,
+    )
+except ModuleNotFoundError as error:  # workstation: a foreign `tests` package
+    if error.name not in ("tests", "tests.release_test_helpers"):
+        raise
+    from release_test_helpers import (
+        library_aggregate_case,
+        resolver_generality,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]

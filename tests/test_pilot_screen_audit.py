@@ -18,18 +18,23 @@ from scripts.pilot_screen_audit import (
     build_sequencing_depth_analysis,
     count_fastq_records,
     cross_library_target_summary,
+    directional_umi_collapse,
     downsample_gex,
     downsample_grna,
     global_barcode,
     four_library_mean_ci,
     library_layout,
+    load_gex_good_cells,
+    load_sample_summary,
     loaded_cell_collision_fraction,
     occupied_barcode_multiplet_fraction,
     parse_fractions,
     parse_named_ints,
+    resolve_fastqs,
     split_combined_barcode,
     threshold_table,
 )
+from scripts import barcode_layout as bl
 from scripts.pilot_cell_guide_diagnostic import (
     build_cell_diagnostic,
     build_typical_run_flow,
@@ -52,6 +57,7 @@ class PilotAuditParsingTest(unittest.TestCase):
 
     def test_config_order_maps_combined_suffixes_to_global_barcodes(self):
         cfg = {
+            "splitpipe": {"kit": "WT_mega", "chemistry": "v3", "sample_wells": "A1-B12"},
             "libraries": [
                 {"sublibrary_name": "C1", "sample_name": "Control"},
                 {"sublibrary_name": "C2", "sample_name": "Control"},
@@ -70,6 +76,78 @@ class PilotAuditParsingTest(unittest.TestCase):
         self.assertEqual(split_combined_barcode("01_02_03__s2", 2), "01_02_03")
         self.assertIsNone(split_combined_barcode("01_02_03__s1", 2))
         self.assertEqual(global_barcode("01_02_03", 3), "3_01_02_03")
+
+    def test_barcode_layout_samples_without_sample_name(self):
+        """Samples come from pipeline_config.library_samples (DESIGN.md section 9)."""
+        cfg = {
+            "barcode_layout": {
+                "schema": 1,
+                "read_structure": "v3",
+                "round1": {"sets": ["csm-B-R1-rank2"]},
+                "round2": {"sets": ["csm-B-L-rank2"]},
+                "round3": {"sets": ["csm-B-L-rank3"]},
+                "samples": {"Control": "A1:A6", "Treatment": "A7:A12"},
+            },
+            "libraries": [
+                {"sublibrary_name": "L1"},
+                {"sublibrary_name": "L2", "samples": {"Treatment": "A1:A12"}},
+            ],
+        }
+        layout = library_layout(cfg)
+        self.assertEqual(layout[0]["sample_indices"], {"Control": 1, "Treatment": 1})
+        self.assertNotIn("sample_name", layout[0])
+        self.assertEqual(layout[1]["sample_indices"], {"Treatment": 2})
+        self.assertEqual(layout[1]["sample_name"], "Treatment")
+        self.assertEqual(layout[1]["sample_sublib_index"], 2)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            cells = {
+                "Control": ["c1__s1"],
+                "Treatment": ["t1__s1", "t2__s2"],
+            }
+            for sample, barcodes in cells.items():
+                directory = output / "gex_combined" / sample / "DGE_filtered"
+                directory.mkdir(parents=True)
+                pd.DataFrame(
+                    {
+                        "bc_wells": barcodes,
+                        "species": "hg38",
+                        "tscp_count": 10,
+                        "mread_count": 20,
+                    }
+                ).to_csv(directory / "cell_metadata.csv", index=False)
+            good = load_gex_good_cells(output, layout)
+        self.assertEqual(
+            sorted(zip(good["bc_wells"], good["sublibrary"], good["sample_name"])),
+            [
+                ("0_c1", "L1", "Control"),
+                ("0_t1", "L1", "Treatment"),
+                ("1_t2", "L2", "Treatment"),
+            ],
+        )
+
+    def test_fastqs_resolve_through_fastq_inputs(self):
+        """Explicit libraries[].gex_fastqs lists are honoured, in listed order."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            names = ["b_R1.fastq.gz", "b_R2.fastq.gz", "a_R1.fastq.gz", "a_R2.fastq.gz"]
+            for name in names:
+                (root / name).write_bytes(b"")
+            cfg = {
+                "paths": {"fastq_dir": str(root / "unused")},
+                "libraries": [
+                    {
+                        "sublibrary_name": "L1",
+                        "gex_fastqs": [
+                            {"r1": "b_R1.fastq.gz", "r2": "b_R2.fastq.gz"},
+                            {"r1": "a_R1.fastq.gz", "r2": "a_R2.fastq.gz"},
+                        ],
+                    }
+                ],
+            }
+            r1, r2 = resolve_fastqs(cfg, "L1", "GEX", root / "config.yaml")
+        self.assertEqual([path.name for path in r1], ["b_R1.fastq.gz", "a_R1.fastq.gz"])
+        self.assertEqual([path.name for path in r2], ["b_R2.fastq.gz", "a_R2.fastq.gz"])
 
     def test_fastq_counter_validates_four_line_records(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -548,80 +626,87 @@ class PilotAuditDownsamplingTest(unittest.TestCase):
             self.assertEqual(full["molecules_retained_t5_good"], 2)
             self.assertEqual(full["median_umi_t5_good"], 2)
 
+    def _grna_fixture(self, root, ledger_umi_count=None):
+        """Matches, ledger and cohort manifest of one library (L1, one cell)."""
+        match_dir = root / "output/grna_matches"
+        assign_dir = root / "output/grna_assignment"
+        match_dir.mkdir(parents=True)
+        assign_dir.mkdir()
+        guide_rows = [
+            ("g1", "target1", "IBAR1", 1, "pair1", umi)
+            for umi in ("AAAAAAAAAA", "CCCCCCCCCC", "GGGGGGGGGG")
+        ] + [
+            ("g2", "target2", "IBAR2", 2, "pair1", umi)
+            for umi in ("TTTTTTTTTT", "ACACACACAC")
+        ]
+        matches = []
+        annotations = {}
+        for index, (guide, target, ibar, position, pair, umi) in enumerate(
+            guide_rows
+        ):
+            matches.append(
+                {
+                    "read_id": f"read{index}",
+                    "bc_wells": "A",
+                    "grna_name": guide,
+                    "target_gene": target,
+                    "ibar_seq_corrected": ibar,
+                    "ibar_seq": ibar,
+                    "umi": umi,
+                }
+            )
+            annotations[guide] = {
+                "bc_wells": "0_A",
+                "grna_name": guide,
+                "target_gene": target,
+                "ibar_seq_corrected": ibar,
+                "ibar_seq_unresolved": "",
+                "sublibrary": "L1",
+                "position": position,
+                "pair_id": pair,
+            }
+        ledger = pd.DataFrame(list(annotations.values()))
+        if ledger_umi_count is not None:
+            ledger["umi_count"] = [ledger_umi_count[g] for g in ledger["grna_name"]]
+        pd.DataFrame(matches).to_csv(
+            match_dir / "L1_grna_matches.tsv.gz", sep="\t", index=False
+        )
+        ledger.to_csv(assign_dir / "grna_umi_counts.csv.gz", index=False)
+        work = root / "work"
+        work.mkdir()
+        (work / "cohort_manifest.json").write_text(
+            json.dumps(
+                {
+                    "libraries": {
+                        "L1": {
+                            "global_index": 0,
+                            "gex_good_base_barcodes": ["A"],
+                            "t5_good_base_barcodes": ["A"],
+                            "expected_gex_good_umi_total": 0,
+                            "expected_t5_good_cells": 1,
+                        }
+                    }
+                }
+            )
+        )
+        return work
+
+    def _run_grna(self, root, work):
+        return downsample_grna(
+            root / "output",
+            work,
+            root / "report",
+            "L1",
+            fractions=(0.5, 1.0),
+            chunk_size=2,
+            max_umi_edits=1,
+        )
+
     def test_grna_rarefaction_reproduces_full_depth_pair_call(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            match_dir = root / "output/grna_matches"
-            assign_dir = root / "output/grna_assignment"
-            match_dir.mkdir(parents=True)
-            assign_dir.mkdir()
-            guide_rows = [
-                ("g1", "target1", "IBAR1", 1, "pair1", umi)
-                for umi in ("AAAAAAAAAA", "CCCCCCCCCC", "GGGGGGGGGG")
-            ] + [
-                ("g2", "target2", "IBAR2", 2, "pair1", umi)
-                for umi in ("TTTTTTTTTT", "ACACACACAC")
-            ]
-            matches = []
-            annotations = []
-            for index, (guide, target, ibar, position, pair, umi) in enumerate(
-                guide_rows
-            ):
-                matches.append(
-                    {
-                        "read_id": f"read{index}",
-                        "bc_wells": "A",
-                        "grna_name": guide,
-                        "target_gene": target,
-                        "ibar_seq_corrected": ibar,
-                        "ibar_seq": ibar,
-                        "umi": umi,
-                    }
-                )
-                annotations.append(
-                    {
-                        "bc_wells": "0_A",
-                        "grna_name": guide,
-                        "target_gene": target,
-                        "ibar_seq_corrected": ibar,
-                        "ibar_seq_unresolved": "",
-                        "sublibrary": "L1",
-                        "position": position,
-                        "pair_id": pair,
-                    }
-                )
-            pd.DataFrame(matches).to_csv(
-                match_dir / "L1_grna_matches.tsv.gz", sep="\t", index=False
-            )
-            pd.DataFrame(annotations).to_csv(
-                assign_dir / "grna_umi_counts.csv.gz", index=False
-            )
-            work = root / "work"
-            work.mkdir()
-            (work / "cohort_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "libraries": {
-                            "L1": {
-                                "global_index": 0,
-                                "gex_good_base_barcodes": ["A"],
-                                "t5_good_base_barcodes": ["A"],
-                                "expected_gex_good_umi_total": 0,
-                                "expected_t5_good_cells": 1,
-                            }
-                        }
-                    }
-                )
-            )
-            destination = downsample_grna(
-                root / "output",
-                work,
-                root / "report",
-                "L1",
-                fractions=(0.5, 1.0),
-                chunk_size=2,
-                max_umi_edits=1,
-            )
+            work = self._grna_fixture(root)
+            destination = self._run_grna(root, work)
             curve = pd.read_csv(destination)
             full = curve[curve["fraction"] == 1].iloc[0]
             self.assertEqual(full["gex_grna_good_cells_t5"], 1)
@@ -629,6 +714,67 @@ class PilotAuditDownsamplingTest(unittest.TestCase):
             self.assertEqual(full["precollapse_umis_all_barcodes"], 5)
             self.assertEqual(full["collapsed_umis_all_barcodes"], 5)
             self.assertEqual(full["collapsed_umis_t5_full_cohort"], 5)
+            parity = json.loads(
+                (root / "report/downsampling/grna_L1_ledger_parity.json").read_text()
+            )
+            self.assertEqual(parity["ledger_vintage"], "pre_v3_no_step4_record")
+            self.assertEqual(parity["mismatches"], [])
+
+    def test_pre_v3_ledger_difference_is_reported_not_asserted(self):
+        """A ledger without the Step 4 record may differ by the old tie rule."""
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = self._grna_fixture(root, ledger_umi_count={"g1": 4, "g2": 2})
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                destination = self._run_grna(root, work)
+            self.assertTrue(destination.exists())
+            parity = json.loads(
+                (root / "report/downsampling/grna_L1_ledger_parity.json").read_text()
+            )
+            self.assertEqual(parity["ledger_vintage"], "pre_v3_no_step4_record")
+            self.assertEqual(parity["ledger_collapsed_umis_all_barcodes"], 6)
+            self.assertEqual(parity["downsample_collapsed_umis_all_barcodes"], 5)
+            self.assertEqual(len(parity["mismatches"]), 1)
+            self.assertIn("pre-v3 Step 4", stderr.getvalue())
+            self.assertIn("Re-run Step 4", stderr.getvalue())
+
+    def test_v3_ledger_difference_stops_the_downsample(self):
+        from scripts import grna_io
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = self._grna_fixture(root, ledger_umi_count={"g1": 4, "g2": 2})
+            assign_dir = root / "output/grna_assignment"
+            grna_io.write_step_record(
+                assign_dir / "grna_dedicated.record.json",
+                step="step4", library=None, settings={}, inputs={},
+                outputs={"counts": assign_dir / "grna_umi_counts.csv.gz"},
+            )
+            with self.assertRaisesRegex(AssertionError, "differs from the Step 4 ledger"):
+                self._run_grna(root, work)
+
+    def test_v3_ledger_in_parity_passes(self):
+        from scripts import grna_io
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = self._grna_fixture(root, ledger_umi_count={"g1": 3, "g2": 2})
+            assign_dir = root / "output/grna_assignment"
+            grna_io.write_step_record(
+                assign_dir / "grna_dedicated.record.json",
+                step="step4", library=None, settings={}, inputs={},
+                outputs={"counts": assign_dir / "grna_umi_counts.csv.gz"},
+            )
+            self._run_grna(root, work)
+            parity = json.loads(
+                (root / "report/downsampling/grna_L1_ledger_parity.json").read_text()
+            )
+            self.assertEqual(parity["ledger_vintage"], "v3_step4_record")
+            self.assertEqual(parity["mismatches"], [])
 
 
 class PilotCellGuideDiagnosticTest(unittest.TestCase):
@@ -837,6 +983,97 @@ class PilotCellGuideDiagnosticTest(unittest.TestCase):
             & ~zero["stage"].str.contains("fixed_cohort")
         ]
         self.assertTrue((molecule_stages["library_estimate"] == 0).all())
+
+
+class PilotAuditSampleSummaryTest(unittest.TestCase):
+    """agg_sample_summary.csv rows are selected by the sample column."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.library = Path(temporary.name) / "gex_C1"
+        (self.library / "process").mkdir(parents=True)
+
+    def _native(self, samples):
+        definition = {key: {} for key in bl.RUN_DEFINITION_KEYS}
+        definition["schema"] = bl.RUN_DEFINITION_SCHEMA
+        definition["samples"] = {name: {"wells": [], "winds": []} for name in samples}
+        (self.library / "process" / bl.RUN_DEFINITION_NAME).write_text(json.dumps(definition))
+
+    def _legacy(self, name):
+        run = {"sample": {"samples": [{"name": name, "well_list": [["A1"]], "meta": False}]}}
+        (self.library / "process" / bl.LEGACY_RUN_DEFINITION_NAME).write_text(json.dumps(run))
+
+    def _summary(self, rows):
+        pd.DataFrame(rows).to_csv(self.library / "agg_sample_summary.csv", index=False)
+
+    def test_native_row_is_chosen_by_sample_not_position(self):
+        self._native(["ctrl"])
+        self._summary([
+            {"sample": "other", "valid_barcode_fraction": 0.1, "sequencing_saturation": 0.1,
+             "transcriptome_map_fraction": 0.1},
+            {"sample": "ctrl", "valid_barcode_fraction": 0.7, "sequencing_saturation": 0.4,
+             "transcriptome_map_fraction": 0.8, "loaded_cells": 16250},
+        ])
+        self.assertEqual(
+            load_sample_summary(self.library, {"sublibrary_name": "C1"}),
+            {"valid_barcode_fraction": 0.7, "sequencing_saturation": 0.4,
+             "transcriptome_map_fraction": 0.8},
+        )
+
+    def test_native_samples_are_combined(self):
+        self._native(["a", "b"])
+        common = {"valid_barcode_fraction": 0.7, "transcriptome_map_fraction": 0.8}
+        self._summary([
+            {"sample": "a", "sequencing_saturation": 0.5, "number_of_tscp": 50,
+             "number_of_mreads": 100, **common},
+            {"sample": "b", "sequencing_saturation": 0.0, "number_of_tscp": 100,
+             "number_of_mreads": 100, **common},
+        ])
+        result = load_sample_summary(self.library, {"sublibrary_name": "C1"})
+        self.assertAlmostEqual(result["sequencing_saturation"], 0.25)
+        self.assertEqual(result["valid_barcode_fraction"], 0.7)
+        self._summary([
+            {"sample": "a", "sequencing_saturation": 0.5, "number_of_tscp": 50,
+             "number_of_mreads": 100, "valid_barcode_fraction": 0.7,
+             "transcriptome_map_fraction": 0.8},
+            {"sample": "b", "sequencing_saturation": 0.0, "number_of_tscp": 100,
+             "number_of_mreads": 100, "valid_barcode_fraction": 0.6,
+             "transcriptome_map_fraction": 0.8},
+        ])
+        with self.assertRaisesRegex(ValueError, "valid_barcode_fraction differs"):
+            load_sample_summary(self.library, {"sublibrary_name": "C1"})
+
+    def test_parse_made_library_uses_the_combine_spelling(self):
+        self._legacy("Control")
+        self._summary([
+            {"sample": "Control_2", "valid_barcode_fraction": 0.679,
+             "sequencing_saturation": 0.466, "transcriptome_map_fraction": 0.9},
+        ])
+        entry = {"sublibrary_name": "C2", "sample_name": "Control", "sample_sublib_index": 2}
+        self.assertEqual(load_sample_summary(self.library, entry)["valid_barcode_fraction"], 0.679)
+        with self.assertRaisesRegex(ValueError, "no row for the samples"):
+            load_sample_summary(self.library, {**entry, "sample_sublib_index": 1})
+
+
+class PilotAuditGuideUmiTest(unittest.TestCase):
+    """The audit's UMI collapse is the shared rule of scripts/guide_umi.py."""
+
+    def test_ties_are_broken_by_sequence_not_input_order(self):
+        # Three one-read UMIs in a chain A-B-C: the parent of the tie is the
+        # smaller sequence, whatever the input order.
+        forward = {"AAAA": 1, "AAAC": 1, "AACC": 1}
+        backward = dict(reversed(list(forward.items())))
+        self.assertEqual(directional_umi_collapse(forward), 2)
+        self.assertEqual(directional_umi_collapse(backward), 2)
+        middle_first = {"AAAC": 1, "AAAA": 1, "AACC": 1}
+        self.assertEqual(directional_umi_collapse(middle_first), 2)
+
+    def test_count_condition_and_zero_edits(self):
+        self.assertEqual(directional_umi_collapse({"AAAA": 3, "AAAC": 2}), 1)
+        self.assertEqual(directional_umi_collapse({"AAAA": 2, "AAAC": 2}), 2)
+        self.assertEqual(directional_umi_collapse({"AAAA": 3, "AAAC": 1}, max_edits=0), 2)
+        self.assertEqual(directional_umi_collapse({}), 0)
 
 
 if __name__ == "__main__":

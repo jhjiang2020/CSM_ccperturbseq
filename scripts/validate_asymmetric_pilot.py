@@ -22,6 +22,37 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Barcode layout of the synthetic fixture cells. Step 4 takes each cell's
+# sample from the layout (DESIGN.md section 9) and parses the cell keys, whose
+# Round-1 part has three digits (001-080) and Rounds 2/3 two digits. Two
+# Round-1 sets give a 192-well round (three-digit indices); the sample holds
+# every well of the first set. parse-n141_R1_v3_8 is a stock set: import the
+# stock sets once per checkout (scripts/import_stock_barcode_sets.py).
+FIXTURE_LAYOUT = {
+    'schema': 1,
+    'read_structure': 'v3',
+    'round1': {'sets': ['csm-B-R1-rank2', 'parse-n141_R1_v3_8']},
+    'round2': {'sets': ['csm-B-L-rank2']},
+    'round3': {'sets': ['csm-B-L-rank3']},
+}
+
+
+def native_layout_config(config):
+    """``config`` with a barcode_layout block in place of libraries[].sample_name.
+
+    Fixture templates written before v3 name the sample with ``sample_name``;
+    a config may not carry both layout forms, so the name moves into
+    ``barcode_layout.samples``.
+    """
+    config = copy.deepcopy(config)
+    names = [library.pop('sample_name', None) for library in config.get('libraries', [])]
+    sample = next((name for name in names if name), 'Synthetic')
+    if 'barcode_layout' not in config:
+        layout = copy.deepcopy(FIXTURE_LAYOUT)
+        layout['samples'] = {sample: {FIXTURE_LAYOUT['round1']['sets'][0]: 'all'}}
+        config['barcode_layout'] = layout
+    return config
+
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
@@ -219,6 +250,7 @@ def build_fixture(config_path, destination, pairs_per_library=20, max_reads=100_
     fixture_config['guide_assignment'].update(min_umi_threshold=1, max_umi_edits=1, compute_saturation_curve=False)
     fixture_config['barcode_extraction'] = {'n_processes': 1}
     fixture_config['libraries'] = [{'sublibrary_name': 'POOL', 'grna_prefix': 'asymmetric', 'sample_name': 'Synthetic'}]
+    fixture_config = native_layout_config(fixture_config)
     (destination / 'config_template.yaml').write_text(yaml.safe_dump(fixture_config, sort_keys=False))
     manifest = dict(schema_version=1, source_config_sha256=digest(config_path.read_text()),
                     source_reference=str(reference_path), source_reference_sha256=digest(reference_path.read_text()),
@@ -269,7 +301,7 @@ def validate_fixture(fixture, output, workers):
     for case in ('legacy_7_7', 'design_7_7', 'design_7_4'):
         asymmetric = case == 'design_7_4'
         prefix = 'asymmetric' if asymmetric else 'symmetric'
-        config = yaml.safe_load((fixture / 'config_template.yaml').read_text())
+        config = native_layout_config(yaml.safe_load((fixture / 'config_template.yaml').read_text()))
         reference_path = fixture / ('reference_7_4.csv' if asymmetric else 'reference_7_7.csv')
         config['paths'] = {'grna_reference': str(reference_path), 'output_dir': str(output / case), 'fastq_dir': str(fixture)}
         config['libraries'][0]['grna_prefix'] = 'asymmetric' if asymmetric else 'control'

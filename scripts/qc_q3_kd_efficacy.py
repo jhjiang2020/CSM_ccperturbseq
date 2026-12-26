@@ -737,8 +737,8 @@ def filter_and_compute_inferred_gene_kd(adata, umi_df, ctrl_bcs_per_sample, back
     results = []
 
     def compute_cpm(gene, group_bcs):
-        query_g = gene if gene in adata.var_names else f"{gene}_hg38"
-        if query_g not in adata.var_names: return np.nan
+        query_g = _gene_form(gene, adata.var_names)
+        if query_g is None: return np.nan
         expr = adata[adata.obs.index.isin(group_bcs), query_g].X
         if hasattr(expr, 'toarray'): expr = expr.toarray().flatten()
         else: expr = np.asarray(expr).flatten()
@@ -899,10 +899,9 @@ def compute_custom_de(adata, target_idx, ctrl_idx, readout_gene=None):
             
         valid_genes = []
         for g in readout_gene:
-            if g in result_df['names'].values:
-                valid_genes.append(g)
-            elif f"{g}_hg38" in result_df['names'].values:
-                valid_genes.append(f"{g}_hg38")
+            form = _gene_form(g, set(result_df['names'].values))
+            if form is not None:
+                valid_genes.append(form)
             else:
                 matches = result_df[result_df['names'].str.startswith(f"{g}_")]['names'].tolist()
                 if matches:
@@ -947,9 +946,9 @@ def compute_kd_metrics(adata, guide_groups, ctrl_barcodes, sample_label, min_cel
 
         # Check if target gene exists in var
         if target_gene not in adata.var_names:
-            # Try appending _hg38
-            if f"{target_gene}_hg38" in adata.var_names:
-                target_gene = f"{target_gene}_hg38"
+            # Bare symbol X or legacy X_hg38, in either direction
+            if _gene_form(target_gene, adata.var_names) is not None:
+                target_gene = _gene_form(target_gene, adata.var_names)
             else:
                 # Try case-insensitive or base name match
                 matches = [g for g in adata.var_names if g.split('_')[0].upper() == target_gene.split('_')[0].upper()]
@@ -1437,14 +1436,96 @@ def plot_detected_vs_inferred(combined_results, save_path, show=False):
 
 
 
+GENOME_SUFFIX = '_hg38'
+
+
+def _gene_form(gene, names):
+    """The spelling of `gene` present in `names`, or None.
+
+    v3 objects use the bare symbol `X` (DESIGN.md section 7.6, decision D7);
+    objects of the old pipeline use `X_hg38`. Either spelling of the query is
+    accepted against either kind of object: the query as given, then the
+    bare symbol, then the suffixed one.
+    """
+    gene = str(gene)
+    bare = gene[:-len(GENOME_SUFFIX)] if gene.endswith(GENOME_SUFFIX) else gene
+    for candidate in (gene, bare, bare + GENOME_SUFFIX):
+        if candidate in names:
+            return candidate
+    return None
+
+
 def _resolve_gene_name(gene, var_names):
-    """Resolve a gene name to its match in adata.var_names (handles _hg38 suffix)."""
-    if gene in var_names:
-        return gene
-    if f"{gene}_hg38" in var_names:
-        return f"{gene}_hg38"
-    matches = [g for g in var_names if g.split('_')[0].upper() == gene.upper()]
+    """Resolve a gene name to its match in adata.var_names (X or X_hg38, either way)."""
+    form = _gene_form(gene, var_names)
+    if form is not None:
+        return form
+    bare = str(gene)[:-len(GENOME_SUFFIX)] if str(gene).endswith(GENOME_SUFFIX) else str(gene)
+    matches = [g for g in var_names if g.split('_')[0].upper() == bare.upper()]
     return matches[0] if matches else None
+
+
+def _pipeline_config():
+    try:
+        import scripts.pipeline_config as module
+    except ModuleNotFoundError as error:
+        if error.name not in ('scripts', 'scripts.pipeline_config'):
+            raise
+        import pipeline_config as module
+    return module
+
+
+def sample_order(cfg=None, *frames):
+    """Samples to report, in config order, then any other sample in `frames`.
+
+    The config order is `pipeline_config.library_samples` over the libraries
+    (several samples per sublibrary allowed). Samples found in the `sample`
+    column of `frames` (obs of the object, or tables derived from it) and not
+    in the config are appended in order of appearance; empty values (cells of
+    excluded wells) are skipped.
+    """
+    order = []
+    if cfg is not None:
+        pipeline_config = _pipeline_config()
+        for library in pipeline_config.library_names(cfg):
+            for sample in pipeline_config.library_samples(cfg, library):
+                if sample not in order:
+                    order.append(sample)
+    for frame in frames:
+        if frame is None or 'sample' not in frame.columns:
+            continue
+        for value in pd.unique(frame['sample'].dropna().astype(str)):
+            if value and value not in order:
+                order.append(value)
+    return order
+
+
+def cell_samples(frame, cfg=None):
+    """Per-cell sample of the rows of `frame` (cells of the object's obs).
+
+    The object's own `sample` field (written by Step 5 from the barcode
+    layout) when present. Otherwise the `sublibrary` column, which identifies
+    the sample only when the sublibrary carries one sample
+    (`pipeline_config.library_samples`); with several samples the error asks
+    for the `sample` field.
+    """
+    if 'sample' in frame.columns:
+        return frame['sample']
+    if 'sublibrary' not in frame.columns or cfg is None:
+        raise ValueError("cells carry neither obs['sample'] nor obs['sublibrary']; "
+                         "rebuild the object with Step 5, which writes the per-cell sample")
+    pipeline_config = _pipeline_config()
+    mapping = {}
+    for library in pipeline_config.library_names(cfg):
+        samples = pipeline_config.library_samples(cfg, library)
+        mapping[library] = samples[0] if len(samples) == 1 else None
+    several = sorted({str(lib) for lib in frame['sublibrary'].dropna().unique()
+                      if mapping.get(str(lib), '') is None})
+    if several:
+        raise ValueError(f"sublibraries {several} carry several samples (barcode_layout / "
+                         "libraries[].samples); the per-cell sample must come from "
+                         "obs['sample'], written by Step 5")
+    return frame['sublibrary'].astype(str).map(mapping)
 
 
 def _extract_expr(adata, barcodes, gene_name):
@@ -2439,7 +2520,7 @@ def classify_inferred_sources(adata, assignment_df, umi_df, method="percentile",
     inf_singlets['source'] = source_labels.values
 
     # 6. Print summary
-    for sample_name in ['Control', 'Treatment']:
+    for sample_name in sample_order(None, adata.obs, inf_singlets):
         samp = inf_singlets[inf_singlets['sample'] == sample_name]
         if samp.empty:
             continue
@@ -2487,9 +2568,9 @@ def main():
     # --- 4. Compute KD metrics per test set × sample ---
     print("\n  4. Computing KD metrics...")
 
-    lib_to_sample = {}
-    for lib in cfg['libraries']:
-        lib_to_sample[lib['sublibrary_name']] = lib['sample_name']
+    # Samples in config order (pipeline_config.library_samples), then any
+    # other value of the object's per-cell sample field.
+    samples = sample_order(cfg, adata.obs)
 
     out_dir = os.path.join(output_dir, 'qc_analysis')
     os.makedirs(out_dir, exist_ok=True)
@@ -2499,11 +2580,9 @@ def main():
     # Extract ctrl_ctrl reference cells ONCE per sample from perfect singlets
     perfect_singlets = cell_sets.get('perfect_singlet', (pd.DataFrame(), 10, False))[0]
     ctrl_barcodes_per_sample = {}
-    for sample_name in ['Control', 'Treatment']:
-        if 'sample' in perfect_singlets.columns:
-            ps_sample = perfect_singlets[perfect_singlets['sample'] == sample_name]
-        elif 'sublibrary' in perfect_singlets.columns:
-            ps_sample = perfect_singlets[perfect_singlets['sublibrary'].map(lib_to_sample) == sample_name]
+    for sample_name in samples:
+        if 'sample' in perfect_singlets.columns or 'sublibrary' in perfect_singlets.columns:
+            ps_sample = perfect_singlets[cell_samples(perfect_singlets, cfg) == sample_name]
         else:
             ps_sample = pd.DataFrame()
         ctrl = get_ctrl_ctrl_cells(ps_sample)
@@ -2517,10 +2596,8 @@ def main():
             print(f"    No cells in this set, skipping.")
             continue
 
-        for sample_name in ['Control', 'Treatment']:
-            sample_mask = cell_df['sample'] == sample_name
-            if 'sample' not in cell_df.columns:
-                sample_mask = cell_df['sublibrary'].map(lib_to_sample) == sample_name
+        for sample_name in samples:
+            sample_mask = cell_samples(cell_df, cfg) == sample_name
 
             sample_cells = cell_df[sample_mask]
 
@@ -2622,7 +2699,7 @@ def main():
                 print(f"\n  7b. Source 1 DE validation ({len(source1):,} dropout inferred singlets)")
                 source1_results = []
 
-                for sample_name in ['Control', 'Treatment']:
+                for sample_name in samples:
                     s1_sample = source1[source1['sample'] == sample_name]
                     if s1_sample.empty:
                         continue

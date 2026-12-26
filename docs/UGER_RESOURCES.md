@@ -101,6 +101,30 @@ at eight. Kallisto alignment and native molecule workers run in sequence.
 Numerical thread pools are capped in multiprocessing workers to avoid nested
 oversubscription.
 
+Measured Step 1a needs by counting route, one OPS-B lane (402 million read
+pairs, 16 slots, validation runs of 2026-12-25/26):
+
+| Route | Wall time | Largest process | qacct `maxvmem` | Node scratch (`$TMPDIR`) |
+| --- | ---: | ---: | ---: | ---: |
+| STAR unique | 1 h 07 min | 20.3 GB (STAR) | 33 G | 17 GB |
+| kallisto fractional, gene cap 1000 (default) | 1 h 47 min | 21.2 GB (`kallisto bus`); counting process 11.9 GB; proportional total of all processes at most 65 GB | 190 G | 59 GB |
+| kallisto fractional, cap off (`max_genes_per_molecule: 0`) | 2 h 59 min | 43.8 GB (publishing); proportional total of all processes at most 53 GB | 190 G | 221 GB |
+
+For kallisto fractional, `maxvmem` sums the virtual size of the 16 forked
+counting workers, which each count the parent's shared pages; the gene cap does
+not change it. Request at least 16 × 13 G for one lane so that sum fits, with
+the cap on or off. With the default cap keep at least 100 GB free on the node's
+local disk (measured 59 GB, while `kallisto bus` reads its uncompressed input);
+with the cap off keep at least 300 GB. Eight lanes (3.2 billion pairs) were not
+measured. Estimates with the default cap: 10–14 h, one counting process of
+about 40–50 GB, `kallisto bus` about 21 GB, a summed virtual size of 300–500 G
+and about 0.5 TB of node scratch (mostly the uncompressed kallisto input); request
+16 × 32 G with `runtime_hours: 24` on a node with at least 0.6 TB free local
+disk. Estimates with the cap off: 15–25 h, one process of about 140–150 GB, the
+same summed virtual size and 0.6–1.0 TB of node scratch; request 16 × 32 G with
+`runtime_hours: 48` on a node with at least 1.2 TB free local disk. STAR unique
+fits the default `step1a` profile at full depth.
+
 `splitpipe.threads`, `splitpipe.memory_gb` and
 `barcode_extraction.n_processes` are retained legacy config fields; they do not
 reserve UGER resources. Step 2's current loop does not use that process count.

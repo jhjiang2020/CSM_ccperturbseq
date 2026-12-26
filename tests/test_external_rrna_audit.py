@@ -20,6 +20,7 @@ def _finalize_inputs(
     wells: int,
     r2_mode: str,
     r1_length: int,
+    well_range: str | None = "A1-B12",
 ) -> None:
     """Write the products finalize reconciles, for one small library."""
     output.mkdir(parents=True, exist_ok=True)
@@ -47,7 +48,7 @@ def _finalize_inputs(
                     "kit": kit,
                     "chemistry": 3,
                     "physical_sample_wells": wells,
-                    "sample_well_range": "A1-B12",
+                    **({"sample_well_range": well_range} if well_range else {}),
                     "round_sequence_counts": {"1": 96, "2": 96, "3": 96},
                 },
             }
@@ -266,6 +267,57 @@ class ExternalRrnaAuditTest(unittest.TestCase):
         self.assertNotIn("were disabled rather than reported as zero", report)
         self.assertEqual(validation["physical_sample_wells"], 24)
         self.assertEqual(validation["r2_rrna_analysis"], "enabled")
+
+    def test_finalize_names_the_explicit_wells_of_a_library_with_an_excluded_well(self):
+        # legacy_sample_well_spec gives the explicit well list when an excluded
+        # Round-1 well falls inside splitpipe.sample_wells: the sentence must
+        # not claim the whole A1-B12 range.
+        explicit = "A2,A3,A4,A5,A6,A7,A8,A9,A10,A11,A12," + ",".join(
+            f"B{column}" for column in range(1, 13)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            _finalize_inputs(
+                output,
+                kit="WT",
+                wells=23,
+                r2_mode="enabled",
+                r1_length=150,
+                well_range=explicit,
+            )
+            finalize_command(
+                _finalize_args(
+                    output,
+                    expected_kit="WT",
+                    expected_sample_wells=23,
+                    expected_r2_mode="enabled",
+                )
+            )
+            report = (output / "TEST_RRNA_AUDIT.md").read_text()
+        self.assertIn(f"all 23 physical wells ({explicit})", report)
+        self.assertNotIn("A1-B12", report)
+
+    def test_finalize_without_a_well_range_names_only_the_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            _finalize_inputs(
+                output,
+                kit="WT",
+                wells=24,
+                r2_mode="enabled",
+                r1_length=150,
+                well_range=None,
+            )
+            finalize_command(
+                _finalize_args(
+                    output,
+                    expected_kit="WT",
+                    expected_sample_wells=24,
+                    expected_r2_mode="enabled",
+                )
+            )
+            report = (output / "TEST_RRNA_AUDIT.md").read_text()
+        self.assertIn("all 24 physical wells,", report)
 
     def test_finalize_rejects_an_audit_that_used_the_wrong_contract(self):
         with tempfile.TemporaryDirectory() as tmp:

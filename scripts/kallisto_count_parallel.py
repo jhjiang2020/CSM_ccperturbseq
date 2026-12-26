@@ -1,9 +1,11 @@
 """Deterministic, disk-backed barcode shards for native molecule counting.
 
 A complete corrected barcode belongs to one shard. Fork shares immutable EC
-annotations and the installed Parse kernel; workers never modify vendor files.
-Shard summaries are streamed back in barcode order, preserving floating-point
-addition and assignment CSV order from the original serial implementation.
+annotations and the counting options. Shard summaries are streamed back in
+barcode order, preserving floating-point addition and assignment CSV order from
+the original serial implementation, so the outputs do not depend on the worker
+count. An assignment path ending in ``.gz`` is written as deterministic gzip
+(no file name, modification time 0, level 4) through ``grna_io``.
 """
 from __future__ import annotations
 
@@ -20,13 +22,29 @@ from pathlib import Path
 
 try:
     from scripts.kallisto_umi import count_barcode
-except ModuleNotFoundError:
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.kallisto_umi"):
+        raise
     from kallisto_umi import count_barcode
+try:
+    from scripts.grna_io import deterministic_gzip_text
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.grna_io"):
+        raise
+    from grna_io import deterministic_gzip_text
 
 
 _CONTEXT = None
 ASSIGNMENT_COLUMNS = ["bc_wells", "genome", "gene", "gene_name", "count", "exonic",
                       "rt_type", "bc_bcis", "cell_barcode", "polyN", "assignment_weight"]
+ASSIGNMENT_GZIP_LEVEL = 4
+
+
+def open_assignment_output(path):
+    """Text handle for the molecule table: deterministic gzip when ``path`` ends in .gz."""
+    if str(path).endswith(".gz"):
+        return deterministic_gzip_text(path, compresslevel=ASSIGNMENT_GZIP_LEVEL)
+    return open(path, "w", newline="")
 
 
 def barcode_shards(connection, workers):
@@ -55,12 +73,15 @@ def _count_shard(task):
     csv_path = Path(directory) / f"{index}.csv"
     summary_path = Path(directory) / f"{index}.pickle"
     stats = Counter()
+    # Gene cap (DESIGN.md D22 ruling): 0 = off. A molecule with more candidate
+    # genes is written to no gene but stays a molecule of its barcode.
+    cap = context.get("max_genes_per_molecule", 0)
     try:
         cursor = connection.execute(
             "SELECT barcode,umi,ec,SUM(n) FROM reads WHERE barcode>=? AND barcode<=? "
             "GROUP BY barcode,umi,ec ORDER BY barcode,umi,ec", (first, last))
         with csv_path.open("w", newline="") as handle, summary_path.open("wb") as summaries:
-            writer = csv.writer(handle)
+            writer = csv.writer(handle, lineterminator="\n")
             for barcode, rows in itertools.groupby(cursor, key=lambda row: row[0]):
                 wells, bcis, primer, barcode_parts = context["lookup"][barcode]
                 gene_counts, tx_counts = Counter(), Counter()
@@ -74,10 +95,23 @@ def _count_shard(task):
                     context["tx_genes"], fractional=options["gene_assignment"] == "fractional",
                     umi_correction=options.get("umi_correction", "parse"),
                     class_evidence=context["class_evidence"], **kwargs)
+                capped = 0
                 for umi, genes, reads, targets in molecules:
                     stats["molecules"] += 1
                     stats["multigene_molecules"] += len(genes) > 1
                     stats["assigned_read_support"] += reads
+                    if cap and len(genes) > cap:
+                        # No assignment row, no gene or transcript count; still in the
+                        # barcode's molecule total (tscp_count) and read support.
+                        stats["capped_molecules"] += 1
+                        if reads < context["min_reads"]:
+                            stats["molecules_below_read_threshold"] += 1
+                            continue
+                        read_support += reads
+                        capped += 1
+                        continue
+                    if cap:
+                        stats["assignment_rows"] += len(genes)
                     weight = 1.0 / len(genes)
                     for gene in genes:
                         genome, name = context["annotation"][gene]
@@ -97,7 +131,7 @@ def _count_shard(task):
                                 tx_counts[target] += 1.0 / len(targets)
                 # Preserve per-barcode insertion order, including distinct RT identities
                 # mapping to the same well; never sum fractional weights in workers.
-                pickle.dump((wells, list(gene_counts.items()), list(tx_counts.items()), read_support),
+                pickle.dump((wells, list(gene_counts.items()), list(tx_counts.items()), read_support, capped),
                             summaries, protocol=pickle.HIGHEST_PROTOCOL)
     finally:
         connection.close()
@@ -128,9 +162,11 @@ def count_shards(database, assignment_path, ranges, workers, context):
                 connection.execute("CREATE TABLE gene_counts (well TEXT, feature INTEGER, n REAL)")
                 connection.execute("CREATE TABLE tx_counts (well TEXT, feature INTEGER, n REAL)")
                 connection.execute("CREATE TABLE support (well TEXT, n INTEGER)")
+                # Molecules written to no gene by the gene cap (rows only where n > 0).
+                connection.execute("CREATE TABLE capped (well TEXT, n INTEGER)")
                 stats = Counter()
-                with open(assignment_path, "w", newline="") as assignments:
-                    csv.writer(assignments).writerow(ASSIGNMENT_COLUMNS)
+                with open_assignment_output(assignment_path) as assignments:
+                    csv.writer(assignments, lineterminator="\n").writerow(ASSIGNMENT_COLUMNS)
                     # Executor.map yields submission order, independent of completion.
                     for csv_path, summary_path, counters in results:
                         stats.update(counters)
@@ -139,7 +175,7 @@ def count_shards(database, assignment_path, ranges, workers, context):
                         with summary_path.open("rb") as summaries:
                             while True:
                                 try:
-                                    well, genes, transcripts, support = pickle.load(summaries)
+                                    well, genes, transcripts, support, capped = pickle.load(summaries)
                                 except EOFError:
                                     break
                                 connection.executemany("INSERT INTO gene_counts VALUES (?,?,?)",
@@ -147,6 +183,8 @@ def count_shards(database, assignment_path, ranges, workers, context):
                                 connection.executemany("INSERT INTO tx_counts VALUES (?,?,?)",
                                                        [(well, feature, n) for feature, n in transcripts])
                                 connection.execute("INSERT INTO support VALUES (?,?)", (well, support))
+                                if capped:
+                                    connection.execute("INSERT INTO capped VALUES (?,?)", (well, capped))
                         csv_path.unlink()
                         summary_path.unlink()
                 connection.commit()

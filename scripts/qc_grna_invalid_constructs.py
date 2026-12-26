@@ -20,6 +20,78 @@ import yaml
 from qc_grna_spacer_lengths import StructureScanner
 
 
+def _shared_module(name):
+    """Import a shared pipeline module (DESIGN.md section 14, item 10)."""
+    try:
+        return importlib.import_module(f'scripts.{name}')
+    except ModuleNotFoundError as error:
+        if error.name not in ('scripts', f'scripts.{name}'):
+            raise
+        return importlib.import_module(name)
+
+
+def umi_cluster_map(umi_counts, max_edits=1):
+    """`{umi: parent}` of one group: the one shared guide UMI collapse.
+
+    `guide_umi.umi_cluster_map` (B2C section 4.1): UMIs ranked by reads, ties
+    by sequence; a parent absorbs lower-ranked UMIs within `max_edits`
+    (`guide_assignment.max_umi_edits`) with parent >= 2 * child - 1.
+    """
+    return _shared_module('guide_umi').umi_cluster_map(umi_counts, max_edits)
+
+
+def require_single_read_detection(cfg, script):
+    """Stop unless `guide_assignment.min_reads_per_umi` is 1.
+
+    These QCs rebuild Step 4's collapsed UMI count of each cell-guide group
+    from Step 3 reads and compare it with the ledger's `umi_count`, which
+    counts every collapsed UMI (B2C section 4.1). At 2 the detection count is
+    `umi_count_r2` (clusters with at least two reads), which these QCs do not
+    model, so a run with that setting is refused rather than compared with
+    the wrong baseline.
+    """
+    min_reads = _shared_module('pipeline_config').guide_options(cfg)['min_reads_per_umi']
+    if min_reads != 1:
+        raise ValueError(
+            f"{script} supports config key guide_assignment.min_reads_per_umi: 1 only "
+            f"(got {min_reads}); at 2 Step 4 detects on umi_count_r2, which this QC "
+            "does not rebuild")
+    return min_reads
+
+
+def library_cells(cfg, library, root, species='hg38'):
+    """GEX cells of one sublibrary from the Step 1b per-sample cell metadata.
+
+    Reads `gex_combined/<sample>/DGE_filtered/cell_metadata.csv` of every
+    sample of the library (`pipeline_config.library_samples`, so a v3 layout
+    with several samples per sublibrary works) and keeps the rows of this
+    sublibrary: those whose key ends in `__s<k>`, with `k` the 1-based rank of
+    the sublibrary among the config-ordered libraries that carry the sample
+    (DESIGN.md section 7.6), and, when the column exists, whose `sublibrary`
+    is the library. `species` (None for all) filters on the species column.
+    Adds `base_barcode` (the three-well key) and `sample`.
+    """
+    pipeline_config = _shared_module('pipeline_config')
+    names = pipeline_config.library_names(cfg)
+    frames = []
+    for sample in pipeline_config.library_samples(cfg, library):
+        carriers = [name for name in names
+                    if sample in pipeline_config.library_samples(cfg, name)]
+        suffix = f'__s{carriers.index(library) + 1}'
+        path = Path(root)/'gex_combined'/sample/'DGE_filtered/cell_metadata.csv'
+        frame = pd.read_csv(path, dtype={'bc_wells': str, 'sublibrary': str, 'sample': str})
+        keep = frame['bc_wells'].str.endswith(suffix)
+        if 'sublibrary' in frame.columns:
+            keep &= frame['sublibrary'].eq(library)
+        if species is not None:
+            keep &= frame['species'].eq(species)
+        frame = frame[keep].copy()
+        frame['base_barcode'] = frame['bc_wells'].str[:-len(suffix)]
+        frame['sample'] = sample
+        frames.append(frame)
+    return pd.concat(frames, ignore_index=True)
+
+
 def load_step4():
     path = Path(__file__).resolve().with_name('04_assign_grna_to_cells.py')
     spec = importlib.util.spec_from_file_location('step4_invalid_audit', path)
@@ -41,7 +113,7 @@ def morphology(observed, designed):
     return 'truncated' if len(observed) < len(designed) else 'corrupted_or_other_spacer'
 
 
-def collapse_evidence(invalid, valid, overlap, attrs, cluster_map, max_edits=1, min_reads=1):
+def collapse_evidence(invalid, valid, overlap, attrs, cluster_map=umi_cluster_map, max_edits=1, min_reads=1):
     union = {u: invalid[u]+valid[u]-overlap[u] for u in set(invalid)|set(valid)}
     union = {u: n for u,n in union.items() if n >= min_reads}
     mapping = cluster_map(union, max_edits=max_edits)
@@ -62,16 +134,13 @@ def collapse_evidence(invalid, valid, overlap, attrs, cluster_map, max_edits=1, 
 
 def run(args):
     cfg = yaml.safe_load(args.config.read_text())
+    min_reads = require_single_read_detection(cfg, 'qc_grna_invalid_constructs.py')
     root = Path(cfg['paths']['output_dir'])
     out = args.output / args.library
     out.mkdir(parents=True, exist_ok=False)
     libraries = {r['sublibrary_name']: (i,r) for i,r in enumerate(cfg['libraries'])}
     global_index, lib = libraries[args.library]
-    sample_order = [r['sublibrary_name'] for r in cfg['libraries'] if r['sample_name']==lib['sample_name']]
-    suffix = '__s'+str(sample_order.index(args.library)+1)
-    metadata = pd.read_csv(root/'gex_combined'/lib['sample_name']/'DGE_filtered/cell_metadata.csv')
-    metadata = metadata[metadata['bc_wells'].str.endswith(suffix)&(metadata['species']=='hg38')].copy()
-    metadata['base_barcode'] = metadata['bc_wells'].str[:-len(suffix)]
+    metadata = library_cells(cfg, args.library, root)
     metadata['bc_wells'] = str(global_index)+'_'+metadata['base_barcode']
     good = set(metadata['base_barcode'])
     good_global = set(metadata['bc_wells'])
@@ -165,7 +234,6 @@ def run(args):
                 continue
             valid[key][row['umi']] += 1
             overlap[key][row['umi']] += row['read_id'] in invalid_ids
-    step4 = load_step4()
     unit_rows = []
     molecule_rows = []
     new_support = defaultdict(Counter)
@@ -174,9 +242,9 @@ def run(args):
         cell,position,ibar = key
         ref = lookup[(position,ibar)]
         clusters = collapse_evidence(umi_counts,valid[key],overlap[key],attrs[key],
-                                     step4._directional_umi_cluster_map,
+                                     umi_cluster_map,
                                      cfg['guide_assignment'].get('max_umi_edits',1),
-                                     cfg['guide_assignment'].get('min_reads_per_umi',1))
+                                     min_reads)
         counts = Counter()
         for representative,c in clusters.items():
             if not c['invalid_reads']:

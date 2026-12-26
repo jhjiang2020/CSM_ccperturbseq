@@ -7,6 +7,7 @@
 #
 # Usage:
 #   bash submit/submit_pipeline.sh [--config CONFIG] [--step STEP] [--dry-run]
+#                                  [--legacy-step3] [--allow-missing-library] [--legacy-step4]
 #
 # Examples:
 #   bash submit/submit_pipeline.sh                  # Submit all steps
@@ -14,6 +15,12 @@
 #   bash submit/submit_pipeline.sh --step 2,3       # Submit Steps 2 and 3
 #   bash submit/submit_pipeline.sh --dry-run        # Show what would be submitted
 #   bash submit/submit_pipeline.sh --config /path/to/config.yaml
+#   bash submit/submit_pipeline.sh --step 4,5 --legacy-step3   # Step 4 on match files without a record
+#
+# Optional worker flags, passed on only when given (as qsub -v variables):
+#   --legacy-step3           Step 4 (and the Step 1c aggregate) accept Step 3 match files without a record
+#   --allow-missing-library  Steps 3 and 4 skip, and record, a library whose input is missing
+#   --legacy-step4           Step 5 accepts Step 4 products without a record
 # ==============================================================================
 
 set -euo pipefail
@@ -23,6 +30,7 @@ SUBMIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="$(dirname "${SUBMIT_DIR}")/config.yaml"
 STEPS="all"
 DRY_RUN=false
+STEP_FLAGS=()
 
 # --- Parse arguments ---
 while [[ $# -gt 0 ]]; do
@@ -30,11 +38,15 @@ while [[ $# -gt 0 ]]; do
         --config)   CONFIG="$2"; shift 2 ;;
         --step)     STEPS="$2"; shift 2 ;;
         --dry-run)  DRY_RUN=true; shift ;;
+        --legacy-step3|--allow-missing-library|--legacy-step4) STEP_FLAGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: bash submit_pipeline.sh [--config CONFIG] [--step STEP] [--dry-run]"
+            echo "Usage: bash submit_pipeline.sh [--config CONFIG] [--step STEP] [--dry-run] [--legacy-step3] [--allow-missing-library] [--legacy-step4]"
             echo "  --config CONFIG   Path to config.yaml (default: ${CONFIG})"
             echo "  --step STEP       Comma-separated steps to submit: 1,2,3,4,5 or 'all'"
             echo "  --dry-run         Print qsub commands without executing"
+            echo "  --legacy-step3    Step 4 accepts Step 3 match files without a record"
+            echo "  --allow-missing-library  Steps 3 and 4 skip (and record) a library without input"
+            echo "  --legacy-step4    Step 5 accepts Step 4 products without a record"
             exit 0
             ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
@@ -78,4 +90,5 @@ if [[ "${DRY_RUN}" == true ]]; then DRY_ARGS+=(--dry-run); fi
 TIMEOUT_ARGS=()
 if command -v timeout >/dev/null 2>&1; then TIMEOUT_ARGS=(timeout 30s); fi
 exec ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${PYTHON_BIN}" "${SUBMIT_DIR}/../scripts/uger_resources.py" \
-    --config "${CONFIG}" --pipeline --steps "${STEPS}" ${DRY_ARGS[@]+"${DRY_ARGS[@]}"}
+    --config "${CONFIG}" --pipeline --steps "${STEPS}" ${DRY_ARGS[@]+"${DRY_ARGS[@]}"} \
+    ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}

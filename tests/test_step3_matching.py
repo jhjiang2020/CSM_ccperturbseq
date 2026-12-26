@@ -2,6 +2,7 @@ import csv
 import gzip
 import importlib.util
 import itertools
+import os
 import random
 import subprocess
 import sys
@@ -11,6 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
+
+
+# Step 3's main() requires edlib. Where edlib is missing (the workstation),
+# the Step 3 commands of these tests run with its test-only bypass.
+if importlib.util.find_spec('edlib') is None:
+    os.environ.setdefault('CSM_STEP3_TEST_WITHOUT_EDLIB', '1')
 
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -1,15 +1,28 @@
+import contextlib
+import gzip
+import io
 import json
+import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
+import yaml
 
+from scripts import barcode_layout as bl
 from scripts.gex_umi_saturation import (
+    CountError,
+    NATIVE_DECODER,
     barcode_quality_profile,
     barcode_round_profile,
+    build_parser,
+    build_umi_table,
     compare_command,
+    decoding_sentence,
     contiguity_control_command,
     fit_saturating_complexity,
     frequency_histogram,
@@ -420,6 +433,203 @@ class CompareCommandTest(unittest.TestCase):
                 compare_command(
                     self._args(tmp_path, umi_root, matched_depth=900_000)
                 )
+
+
+
+CUSTOM_DIR = Path(__file__).resolve().parents[1] / "references" / "barcode_sets" / "custom"
+
+
+class SyntheticCount:
+    """A v3 config over the tracked custom sets and one R2 FASTQ (count stage)."""
+
+    def __init__(self, root: Path, seed: int = 11):
+        self.root = root
+        self.rng = random.Random(seed)
+        self.cfg = {
+            "paths": {
+                "output_dir": str(root / "output"),
+                "fastq_dir": str(root / "fastq"),
+                "barcode_set_dirs": [str(CUSTOM_DIR)],
+            },
+            "barcode_layout": {
+                "schema": 1,
+                "read_structure": "v3",
+                "round1": {"sets": ["csm-B-R1-rank2"]},
+                "round2": {"sets": ["csm-B-L-rank2"]},
+                "round3": {"sets": ["csm-B-L-rank3"]},
+                # Well A1 (wind 1) is in no sample.
+                "samples": {"ctrl": "A2:A12,B1:B12"},
+            },
+            "libraries": [{"sublibrary_name": "S1", "gex_prefix": "GEX_S1"}],
+        }
+        self.config_path = root / "config.yaml"
+        self.config_path.write_text(yaml.safe_dump(self.cfg))
+        self.layout = bl.load_layout(self.cfg, str(self.config_path), "S1", quiet=True)
+        self.reads = []
+
+    def sequence(self, rnd, wind):
+        rows = [row for row in self.layout.rounds[rnd].barcode_rows if row.wind == wind]
+        if rnd == 1:
+            rows = [row for row in rows if row.stype == "T"] or rows
+        return rows[0].sequence
+
+    def read(self, umi, bc1, bc2, bc3):
+        structure = self.layout.read_structure
+        read = ["A"] * structure.length
+        for linker in structure.linkers:
+            start, end = linker.span
+            read[start:end] = linker.sequence
+        for (start, end), value in zip(
+            (structure.umi, structure.rounds[1], structure.rounds[2], structure.rounds[3]),
+            (umi, bc1, bc2, bc3),
+        ):
+            read[start:end] = value
+        return "".join(read)
+
+    def umi(self):
+        return "".join(self.rng.choice("ACGT") for _ in range(10))
+
+    def add(self, w1, w2, w3, umi=None, mutate_round=None):
+        sequences = [self.sequence(1, w1), self.sequence(2, w2), self.sequence(3, w3)]
+        if mutate_round is not None:
+            original = sequences[mutate_round - 1]
+            sequences[mutate_round - 1] = original[:3] + ("A" if original[3] != "A" else "C") + original[4:]
+        self.reads.append(self.read(umi or self.umi(), *sequences))
+
+    def write(self):
+        fastq = self.root / "GEX_S1_R2_001.fastq.gz"
+        with gzip.open(fastq, "wt") as handle:
+            for index, read in enumerate(self.reads):
+                handle.write(f"@r{index}\n{read}\n+\n{'F' * len(read)}\n")
+        manifest = self.root / "manifest.csv"
+        pd.DataFrame(
+            {"lane_id": ["L001"], "r1_path": ["unused_R1.fastq.gz"], "r2_path": [str(fastq)]}
+        ).to_csv(manifest, index=False)
+        return manifest
+
+    def run(self, manifest, *extra):
+        args = build_parser().parse_args(
+            [
+                "count",
+                "--config", str(self.config_path),
+                "--library", "S1",
+                "--fastq-manifest", str(manifest),
+                "--output-dir", str(self.root / "umi"),
+                "--platform", "MiSeq",
+                "--cohort", "test",
+                *extra,
+            ]
+        )
+        with mock.patch.dict(os.environ, {"PYTHONHASHSEED": "0"}):
+            args.func(args)
+        label = args.library
+        return json.loads((self.root / "umi" / label / "umi_summary.json").read_text())
+
+
+def standard_count_reads(run):
+    """Dominant cell: 100 molecules x 2 reads plus 2 corrected singletons;
+    nine minor cells: 10 singleton molecules each; noise that is never valid."""
+    for _ in range(100):
+        umi = run.umi()
+        run.add(2, 5, 7, umi=umi)
+        run.add(2, 5, 7, umi=umi)
+    for index in range(9):
+        for _ in range(10):
+            run.add(3 + index, 10 + index, 20 + index)
+    run.add(2, 5, 7, mutate_round=2)
+    run.add(2, 5, 7, mutate_round=3)
+    for _ in range(5):
+        run.add(1, 5, 7)  # Round-1 well A1: in no sample
+    run.reads.append(run.read(run.umi(), "GGGGGGGG", "CCCCCCCC", "TTTTTTTT"))  # no match
+    run.reads.append(run.read("NNNNNAAAAA", run.sequence(1, 2), run.sequence(2, 5), run.sequence(3, 7)))
+    run.reads.append(run.read(run.umi(), run.sequence(1, 2), run.sequence(2, 5), run.sequence(3, 7))[:40])
+
+
+class CountCommandTest(unittest.TestCase):
+    """The count stage decodes with the native layout/decoder API (no Parse)."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.run_ = SyntheticCount(Path(self.temporary.name))
+        standard_count_reads(self.run_)
+        self.manifest = self.run_.write()
+
+    def test_counts_molecules_cells_and_valid_reads(self):
+        summary = self.run_.run(self.manifest)
+        total = len(self.run_.reads)
+        self.assertEqual(summary["observed_read_pairs"], total)
+        self.assertEqual(summary["barcode_valid_read_pairs"], 200 + 90 + 2)
+        self.assertEqual(summary["distinct_molecules"], 100 + 90 + 2)
+        self.assertEqual(summary["distinct_cells"], 10)
+        self.assertEqual(summary["singleton_molecules"], 92)
+        decoding = summary["barcode_decoding"]
+        self.assertEqual(decoding["decoder"], NATIVE_DECODER)
+        self.assertEqual(decoding["layout_library"], "S1")
+        self.assertEqual(decoding["whitelist_identity"], self.run_.layout.whitelist_identity)
+        self.assertEqual(decoding["sample_round1_wells"], 23)
+        self.assertEqual(decoding["calibration"]["first_record"], 0)
+        self.assertEqual(decoding["calibration"]["n_sampled"], total)
+        self.assertFalse(decoding["cdna_length_gate_applied"])
+        histogram = pd.read_csv(self.run_.root / "umi" / "S1" / "molecule_frequency_histogram.csv")
+        self.assertEqual(
+            dict(zip(histogram["reads_per_molecule"], histogram["molecules"])), {1: 92, 2: 100}
+        )
+        self.assertNotIn("barcode_contract", summary)
+
+    def test_record_window_and_calibration_window(self):
+        summary = self.run_.run(
+            self.manifest,
+            "--record-start", "10",
+            "--record-limit", "100",
+            "--calibration-start", "10",
+            "--calibration-end", "110",
+        )
+        self.assertEqual(summary["observed_read_pairs"], 100)
+        self.assertEqual(summary["record_start"], 10)
+        calibration = summary["barcode_decoding"]["calibration"]
+        self.assertEqual((calibration["first_record"], calibration["n_sampled"]), (10, 100))
+        self.assertEqual(calibration["window_used"], "primary")
+
+    def test_layout_library_must_be_a_config_library(self):
+        with self.assertRaisesRegex(CountError, "--layout-library"):
+            self.run_.run(self.manifest, "--library", "C1_offset_block")
+        args = ("--library", "C1_offset_block", "--layout-library", "S1")
+        summary = self.run_.run(self.manifest, *args)
+        self.assertEqual(summary["library"], "C1_offset_block")
+        self.assertEqual(summary["barcode_decoding"]["layout_library"], "S1")
+
+    def test_bad_calibration_window_names_the_option(self):
+        with self.assertRaisesRegex(CountError, "--calibration-end"):
+            self.run_.run(self.manifest, "--calibration-start", "50", "--calibration-end", "50")
+
+    def test_sample_wells_option_is_gone(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            build_parser().parse_args(
+                ["count", "--config", "c", "--library", "l", "--fastq-manifest", "m",
+                 "--output-dir", "o", "--platform", "p", "--cohort", "c",
+                 "--sample-wells", "A1-B12"]
+            )
+
+
+class DecodingSentenceTest(unittest.TestCase):
+    def test_one_decoder_per_comparison(self):
+        native = pd.DataFrame({"barcode_decoder": [NATIVE_DECODER, NATIVE_DECODER]})
+        self.assertIn("native decoder", decoding_sentence(native))
+        legacy = pd.DataFrame({"barcode_decoder": ["parse_runtime_kit"]})
+        self.assertIn("runtime Parse WT v3 contract", decoding_sentence(legacy))
+        mixed = pd.DataFrame({"barcode_decoder": [NATIVE_DECODER, "parse_runtime_kit"]})
+        with self.assertRaisesRegex(ValueError, "barcode_decoding.decoder"):
+            decoding_sentence(mixed)
+
+    def test_summaries_without_the_key_are_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_umi_dir(root, "L1", observed=10, valid=5, histogram={1: 5})
+            table = build_umi_table(
+                pd.DataFrame({"library": ["L1"], "platform": ["MiSeq"], "cohort": ["c"]}), root
+            )
+        self.assertEqual(table["barcode_decoder"].tolist(), ["parse_runtime_kit"])
 
 
 if __name__ == "__main__":

@@ -21,6 +21,10 @@ def load_script(name, filename):
 step4 = load_script("step4_step1c_merge", "04_assign_grna_to_cells.py")
 step5 = load_script("step5_step1c_merge", "05_build_anndata.py")
 
+# Step 4 takes the per-cell sample from the barcode layout (DESIGN.md
+# section 9); these configs have no layout, so the tests pass the resolver.
+ONE_SAMPLE = {"L1": lambda key: "S1"}
+
 
 class Step1cEvidenceMergeTests(unittest.TestCase):
     def test_gex_product_allows_complete_zero_match_inputs(self):
@@ -37,9 +41,7 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
             )
             cfg = {
                 "paths": {"output_dir": str(output)},
-                "libraries": [{
-                    "sublibrary_name": "L1", "sample_name": "S1"
-                }],
+                "libraries": [{"sublibrary_name": "L1"}],
                 "guide_assignment": {
                     "dual_guide_counting_mode": False,
                     "min_umi_threshold": 1,
@@ -50,15 +52,17 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
             product = step4._stream_assignment_product(
                 cfg, str(output), "gex", "gex_grna_identity",
                 False, 1, 1, 1, None, [],
+                sample_resolvers_by_library=ONE_SAMPLE,
             )
             self.assertEqual(product["matrix"].shape, (0, 0))
             self.assertEqual(len(product["assignment"]), 0)
+            self.assertEqual(len(product["guide_table"]), 0)
             assign_dir = step4._write_assignment_product(
                 product, str(output), "gex_grna_identity"
             )
-            self.assertTrue(
-                Path(assign_dir, "step1c_summary.yaml").is_file()
-            )
+            for name in ("step1c_summary.yaml", "gex_grna_cell_guides.tsv.gz",
+                         "gex_grna_cell_constructs.tsv.gz", "gex_grna_umi_matrix_r2.mtx"):
+                self.assertTrue(Path(assign_dir, name).is_file(), name)
             loaded = step5._read_guide_product(
                 step5._guide_product_paths(
                     output, "gex", "gex_grna_identity"
@@ -70,7 +74,7 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
     def _write_matches(path, rows):
         pd.DataFrame(rows).to_csv(path, sep="\t", index=False)
 
-    def test_sources_combine_before_read_filter_and_count_overlap_once(self):
+    def test_sources_combine_before_collapse_and_count_overlap_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dedicated = root / "dedicated.tsv"
@@ -95,14 +99,19 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
                 chunk_size=1,
             )
 
+            # min_reads_per_umi no longer filters (B2C 4.1): every UMI is
+            # counted; umi_count_r2 counts the pooled 2-read UMI only.
             self.assertEqual(len(result), 1)
             row = result.iloc[0]
             self.assertEqual(row["bc_wells"], "0_01_01_01")
-            self.assertEqual(row["umi_count"], 1)
+            self.assertEqual(row["umi_count"], 2)
+            self.assertEqual(row["umi_count_r2"], 1)
+            self.assertEqual(row["umi_count_raw"], 2)
+            self.assertEqual(row["read_count"], 3)
             self.assertEqual(row["exact_umi_count_overlap"], 1)
             self.assertEqual(row["umi_count_both_sources"], 1)
             self.assertEqual(row["source"], "both")
-            self.assertEqual(stats["umis_filtered_low_reads"], 1)
+            self.assertEqual(stats["total_umis_r2"], 1)
 
     def test_dual_gex_evidence_requires_resolved_ibar(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,13 +198,11 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
                 "target_gene": "GENE_A",
                 "umi": "AAAAAAAA",
             }
-            self._write_matches(dedicated_dir / "L1_grna_matches.tsv", [row])
-            self._write_matches(gex_dir / "L1_grna_matches.tsv", [row])
+            for directory in (dedicated_dir, gex_dir):
+                pd.DataFrame([row]).to_csv(directory / "L1_grna_matches.tsv.gz", sep="\t",
+                                           index=False, compression="gzip")
             cfg = {
-                "libraries": [{
-                    "sublibrary_name": "L1",
-                    "sample_name": "sample",
-                }],
+                "libraries": [{"sublibrary_name": "L1"}],
                 "guide_assignment": {
                     "dual_guide_counting_mode": False,
                     "min_umi_threshold": 1,
@@ -214,8 +221,13 @@ class Step1cEvidenceMergeTests(unittest.TestCase):
                 ncpus=1,
                 ref_df=pd.DataFrame({"grna_name": ["guide_A"]}),
                 available_cols=["grna_name"],
+                sample_resolvers_by_library=ONE_SAMPLE,
             )
             self.assertEqual(product["matrix"].shape, (1, 1))
+            self.assertEqual(product["matrix_r2"].shape, (1, 1))
+            self.assertEqual(product["matrix_r2"].nnz, 1)  # one UMI read twice in the pool
+            self.assertEqual(list(product["guide_table"]["grna_name"]), ["guide_A"])
+            self.assertEqual(product["deduped"].iloc[0]["sample_name"], "S1")
             self.assertEqual(product["matrix"][0, 0], 1)
             self.assertEqual(product["assignment"].iloc[0]["source"], "both")
 

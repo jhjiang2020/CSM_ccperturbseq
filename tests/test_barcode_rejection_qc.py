@@ -1,22 +1,27 @@
-"""Focused tests for Step-1a/Step-2 barcode parity and rejection replay."""
+"""Focused tests for Step-1a/Step-2 barcode parity and rejection replay.
+
+The whitelists come from synthetic barcode layouts (tracked custom barcode sets
+under references/barcode_sets/custom); nothing here needs Parse. The replica
+decoder tests keep their fixed expected numbers from the Parse-era version.
+"""
 
 import gzip
+import json
+import random
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 
 import pandas as pd
+import yaml
 
-from scripts.barcode_contract import (
-    BarcodeContract,
-    apply_step1a_contract_to_bcinfo,
-    enforce_bc1_namespace,
-    expand_well_range,
-    load_runtime_kit_contract,
-    validate_step2_contract,
-)
+from scripts import barcode_contract as bc
+from scripts import barcode_layout as bl
+from scripts import barcode_rejection_qc as qc
+from scripts import pipeline_config as pc
 from scripts.barcode_rejection_qc import (
+    AuditWhitelist,
     _assert_public_privacy,
     _policy_acceptance,
     classify_native_read,
@@ -25,46 +30,18 @@ from scripts.barcode_rejection_qc import (
     read_r2_windows,
 )
 
-
-class FakeBCInfo:
-    def __init__(self, frame, spans):
-        self.frame = frame
-        self.spans = spans
-
-    def get_seq_to_bci(self, round_number):
-        subset = self.frame[self.frame["bc_round"] == round_number]
-        return dict(zip(subset["sequence"], subset["bci"]))
-
-    def get_seq_to_windzp(self, round_number):
-        subset = self.frame[self.frame["bc_round"] == round_number]
-        return dict(zip(subset["sequence"], subset["wind"]))
-
-    def get_amp_starts_ends(self):
-        return (
-            [value[0] for value in self.spans],
-            [value[1] for value in self.spans],
-        )
-
-
-class MutableFakeBCInfo(FakeBCInfo):
-    def get_bc_data(self, round_number):
-        return self.frame[self.frame["bc_round"] == round_number].copy()
-
-    def get_bc_dict(self, round_number):
-        return {0: {}}
-
-    def set_bc_data_dict(self, round_number, frame, _barcode_dict):
-        other = self.frame[self.frame["bc_round"] != round_number]
-        self.frame = pd.concat([other, frame], ignore_index=True)
-
-
-class FakeBCUtils:
-    @staticmethod
-    def filter_bc_dict(barcode_dict, _keep):
-        return barcode_dict
+ROOT = Path(__file__).resolve().parents[1]
+CUSTOM_DIR = ROOT / "references" / "barcode_sets" / "custom"
+STOCK_DIR = ROOT / "references" / "barcode_sets" / "stock"
+V3_AMPLICON = "NNNNNNNNNN33333333ATGAGGGGTCAG22222222TCCAACCACCTC11111111"
+V2_AMPLICON = (
+    "NNNNNNNNNN33333333GTGGCCGATGTTTCGCATCGGCGTACGACT22222222"
+    "ATCCACGTGCTTGAGACTGTGG11111111"
+)
 
 
 def synthetic_contract():
+    """A six-nucleotide whitelist with a linker-free read structure."""
     rows = [
         (1, "AAAAAA", 1, "01", "A1"),
         (1, "AAAACC", 2, "02", "A2"),
@@ -74,20 +51,16 @@ def synthetic_contract():
         (3, "ACACAC", 1, "01", "A1"),
         (3, "TGTGTG", 2, "02", "A2"),
     ]
-    frame = pd.DataFrame(
-        rows, columns=["bc_round", "sequence", "bci", "wind", "well"]
-    )
-    amplicon = "NN333333222222111111"
-    spans = ((0, 2), (14, 20), (8, 14), (2, 8))
-    return BarcodeContract(
+    frame = pd.DataFrame(rows, columns=["bc_round", "sequence", "bci", "wind", "well"])
+    return AuditWhitelist(
         library="L1",
         kit="WT",
         chemistry=3,
         barcode_table=frame,
         sample_wells=("A1", "A2"),
-        allowed_bc1_winds=frozenset({"01", "02"}),
-        amplicon_sequence=amplicon,
-        barcode_spans=spans,
+        allowed_bc1_winds=frozenset({1, 2}),
+        amplicon_sequence="NN333333222222111111",
+        barcode_spans=((0, 2), (14, 20), (8, 14), (2, 8)),
         artifact_sha256="digest",
     )
 
@@ -96,113 +69,59 @@ def make_read(bc1="AAAAAA", bc2="GGGGGG", bc3="ACACAC"):
     return "AA" + bc3 + bc2 + bc1
 
 
-class BarcodeContractTest(unittest.TestCase):
-    def test_runtime_kit_contract_uses_full_reference_and_requested_wells(self):
-        contract = synthetic_contract()
-        runtime = MutableFakeBCInfo(
-            contract.barcode_table.copy(), contract.barcode_spans
-        )
-        observed = load_runtime_kit_contract(
-            runtime,
-            library="external",
-            kit="WT_mega",
-            chemistry=3,
-            amplicon_sequence=contract.amplicon_sequence,
-            sample_wells=("A1", "A2"),
-        )
-        self.assertEqual(observed.kit, "WT_mega")
-        self.assertEqual(observed.sample_wells, ("A1", "A2"))
-        self.assertEqual(observed.allowed_bc1_winds, frozenset({"01", "02"}))
-        self.assertEqual(len(observed.barcode_table), len(contract.barcode_table))
-        self.assertEqual(len(observed.artifact_sha256), 64)
+def make_config(root, *, samples=None, excluded=None, round3="csm-B-L-rank3"):
+    """A v3 config with one library S1 over the tracked custom sets."""
+    library = {"sublibrary_name": "S1", "gex_prefix": "GEX_S1", "grna_prefix": "GUIDE_S1"}
+    if excluded:
+        library["excluded_round1_wells"] = {"wells": excluded, "reason": "other cell type"}
+    return {
+        "paths": {
+            "output_dir": str(Path(root) / "output"),
+            "fastq_dir": str(Path(root) / "fastq"),
+            "barcode_set_dirs": [str(CUSTOM_DIR)],
+        },
+        "barcode_layout": {
+            "schema": 1,
+            "read_structure": "v3",
+            "round1": {"sets": ["csm-B-R1-rank2"]},
+            "round2": {"sets": ["csm-B-L-rank2"]},
+            "round3": {"sets": [round3]},
+            "samples": samples or {"ctrl": "A1:B12"},
+        },
+        "libraries": [library],
+    }
 
-    def test_expands_all_96_round1_wells(self):
-        wells = expand_well_range("A1-H12")
-        self.assertEqual(len(wells), 96)
-        self.assertEqual(wells[0], "A1")
-        self.assertEqual(wells[-1], "H12")
-        self.assertEqual(len(set(wells)), 96)
 
-    def test_exact_runtime_contract_and_namespace(self):
-        contract = synthetic_contract()
-        runtime = FakeBCInfo(contract.barcode_table, contract.barcode_spans)
-        result = validate_step2_contract(contract, runtime, "WT", 3)
-        self.assertEqual(len(result), 3)
-        self.assertTrue(result["sequence_mapping_match"].all())
-        self.assertTrue(enforce_bc1_namespace("1", contract.allowed_bc1_winds))
-        self.assertFalse(enforce_bc1_namespace("25", contract.allowed_bc1_winds))
+def load(cfg, library="S1"):
+    return bl.load_layout(cfg, None, library, quiet=True)
 
-    def test_mapping_change_fails_fast(self):
-        contract = synthetic_contract()
-        changed = contract.barcode_table.copy()
-        changed.loc[
-            (changed["bc_round"] == 1) & (changed["sequence"] == "AAAAAA"),
-            "wind",
-        ] = "03"
-        with self.assertRaisesRegex(RuntimeError, "contract mismatch"):
-            validate_step2_contract(
-                contract,
-                FakeBCInfo(changed, contract.barcode_spans),
-                "WT",
-                3,
-            )
 
-    def test_missing_sequence_and_metadata_changes_fail_fast(self):
-        contract = synthetic_contract()
-        missing = contract.barcode_table[
-            contract.barcode_table["sequence"] != "AAAAAA"
-        ]
-        cases = [
-            (FakeBCInfo(missing, contract.barcode_spans), "WT", 3),
-            (FakeBCInfo(contract.barcode_table, contract.barcode_spans), "WT_mini", 3),
-            (FakeBCInfo(contract.barcode_table, contract.barcode_spans), "WT", 2),
-            (
-                FakeBCInfo(
-                    contract.barcode_table,
-                    ((0, 2), (13, 19), (8, 14), (2, 8)),
-                ),
-                "WT",
-                3,
-            ),
-        ]
-        for runtime, kit, chemistry in cases:
-            with self.subTest(kit=kit, chemistry=chemistry, spans=runtime.spans):
-                with self.assertRaisesRegex(RuntimeError, "contract mismatch"):
-                    validate_step2_contract(
-                        contract, runtime, kit, chemistry
-                    )
-
-    def test_runtime_superset_is_canonicalized_before_processing(self):
-        contract = synthetic_contract()
-        extra = pd.DataFrame(
-            [(1, "TTTTAA", 99, "99", "H12")],
-            columns=["bc_round", "sequence", "bci", "wind", "well"],
-        )
-        runtime = MutableFakeBCInfo(
-            pd.concat([contract.barcode_table, extra], ignore_index=True),
-            contract.barcode_spans,
-        )
-        configured = validate_step2_contract(
-            contract,
-            runtime,
-            "WT",
-            3,
-            raise_on_mismatch=False,
-        )
-        round1 = configured[configured["bc_round"] == 1].iloc[0]
-        self.assertFalse(round1["sequence_set_match"])
-        self.assertTrue(round1["canonical_subset_match"])
-        self.assertEqual(round1["runtime_only_sequences"], 1)
-
-        result = apply_step1a_contract_to_bcinfo(
-            contract, runtime, FakeBCUtils, "WT", 3
-        )
-        effective = result[result["contract_stage"] == "effective_step2"]
-        self.assertTrue(effective["sequence_mapping_match"].all())
-        self.assertEqual(
-            set(runtime.frame["sequence"]),
-            set(contract.barcode_table["sequence"]),
-        )
+def write_native_step1a(cfg, library="S1"):
+    """A native Step-1a process directory made from ``cfg`` (run definition only)."""
+    layout = load(cfg, library)
+    folder = Path(cfg["paths"]["output_dir"]) / f"gex_{library}" / "process"
+    folder.mkdir(parents=True, exist_ok=True)
+    bl.write_run_definition(
+        folder,
+        layout,
+        pipeline_version="3.0-test",
+        arm="gex",
+        decoder_profile=pc.decoder_profile(cfg, "gex"),
+        calibration={
+            "n_sampled": 1, "n_perfect": 1, "threshold": 5,
+            "window_used": "short", "first_record": 0, "short_input": True,
+        },
+        genome_dir="/medpop/rgupta/Jiahao/test_genome",
+        reference_identity="test",
+        fastq_pairs=[],
+        fastq_identity="test",
+        chunk_pairs=1,
+        detection={"verdict": "ok", "enabled": True, "on_mismatch": "error",
+                   "overrides": {}, "report": None},
+        settings_identity="test",
+    )
+    bl.write_barcode_data_csv(folder, layout)
+    return folder, layout
 
 
 class BarcodeRejectionTest(unittest.TestCase):
@@ -213,10 +132,7 @@ class BarcodeRejectionTest(unittest.TestCase):
                 ("AAAAAA", "GGGGGG", "ACACAC"): 20,
                 ("AAAACC", "GGGGGG", "ACACAC"): 20,
             }
-            | {
-                (f"dummy{index}", "dummy", "dummy"): 1
-                for index in range(10)
-            }
+            | {(f"dummy{index}", "dummy", "dummy"): 1 for index in range(10)}
         )
         self.native = make_policy_corrector(
             self.contract, maximum_edits=1, calibration_counts=self.calibration
@@ -237,16 +153,12 @@ class BarcodeRejectionTest(unittest.TestCase):
     def test_exclusive_rejection_categories(self):
         self.assertEqual(self.category(make_read()), "valid_native")
         self.assertEqual(self.category("AAAA"), "too_short")
+        self.assertEqual(self.category(make_read(bc2="GGNGGG")), "ambiguous_bases")
         self.assertEqual(
-            self.category(make_read(bc2="GGNGGG")), "ambiguous_bases"
+            self.category(make_read(bc2="AGCTAG")), "no_whitelist_neighbor_d2"
         )
         self.assertEqual(
-            self.category(make_read(bc2="AGCTAG")),
-            "no_whitelist_neighbor_d2",
-        )
-        self.assertEqual(
-            self.category(make_read(bc1="AAAAAC")),
-            "ambiguous_nearest_whitelist",
+            self.category(make_read(bc1="AAAAAC")), "ambiguous_nearest_whitelist"
         )
         self.assertEqual(
             self.category(make_read(bc2="GGGGAA")),
@@ -257,27 +169,24 @@ class BarcodeRejectionTest(unittest.TestCase):
             "unsupported_corrected_combination",
         )
         self.assertEqual(
-            self.category(make_read(bc1="CCCCCC")),
-            "outside_allowed_bc1_namespace",
+            self.category(make_read(bc1="CCCCCC")), "outside_allowed_bc1_namespace"
         )
 
+    def test_namespace_accepts_integer_and_padded_well_indices(self):
+        self.assertTrue(qc.in_bc1_namespace("01", {1, 2}))
+        self.assertTrue(qc.in_bc1_namespace(2, {1, 2}))
+        self.assertTrue(qc.in_bc1_namespace("001", {1}))
+        self.assertFalse(qc.in_bc1_namespace("25", {1, 2}))
+
     def test_policy_acceptance_is_monotone_by_edit_distance(self):
-        reads = [
-            make_read(),
-            make_read(bc2="GGGGGA"),
-            make_read(bc2="GGGGAA"),
-        ]
+        reads = [make_read(), make_read(bc2="GGGGGA"), make_read(bc2="GGGGAA")]
         accepted = []
         for maximum in (0, 1, 2):
-            corrector = make_policy_corrector(
-                self.contract, maximum, self.calibration
-            )
+            corrector = make_policy_corrector(self.contract, maximum, self.calibration)
             accepted.append(
                 sum(
                     _policy_acceptance(
-                        sequence,
-                        corrector,
-                        self.contract.allowed_bc1_winds,
+                        sequence, corrector, self.contract.allowed_bc1_winds
                     )[1]
                     for sequence in reads
                 )
@@ -286,26 +195,15 @@ class BarcodeRejectionTest(unittest.TestCase):
         self.assertEqual(accepted, [1, 2, 3])
 
     def test_calibration_transfer_changes_corrected_combination_support(self):
-        supported = make_policy_corrector(
-            self.contract,
-            1,
-            self.calibration,
-        )
+        supported = make_policy_corrector(self.contract, 1, self.calibration)
         unrelated_calibration = Counter(
             {
                 ("AAAACC", "TTTTTT", "TGTGTG"): 20,
                 ("CCCCCC", "TTTTTT", "TGTGTG"): 20,
             }
-            | {
-                (f"unrelated{index}", "dummy", "dummy"): 1
-                for index in range(10)
-            }
+            | {(f"unrelated{index}", "dummy", "dummy"): 1 for index in range(10)}
         )
-        unsupported = make_policy_corrector(
-            self.contract,
-            1,
-            unrelated_calibration,
-        )
+        unsupported = make_policy_corrector(self.contract, 1, unrelated_calibration)
         corrected_read = make_read(bc2="GGGGGA")
         self.assertTrue(supported.call(corrected_read).valid)
         self.assertFalse(unsupported.call(corrected_read).valid)
@@ -313,28 +211,213 @@ class BarcodeRejectionTest(unittest.TestCase):
     def test_published_schema_rejects_identifiers(self):
         _assert_public_privacy(pd.DataFrame({"category": ["valid"]}), "safe")
         with self.assertRaisesRegex(AssertionError, "forbidden"):
-            _assert_public_privacy(
-                pd.DataFrame({"read_id": ["read1"]}), "unsafe"
-            )
+            _assert_public_privacy(pd.DataFrame({"read_id": ["read1"]}), "unsafe")
+
+
+class LayoutWhitelistTest(unittest.TestCase):
+    """The audit whitelist is built from a barcode layout, not from Parse."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_amplicon_of_the_presets_is_parse_notation(self):
+        self.assertEqual(
+            qc.layout_amplicon(type("L", (), {"read_structure": bl.READ_STRUCTURE_PRESETS["v3"]})),
+            V3_AMPLICON,
+        )
+        self.assertEqual(
+            qc.layout_amplicon(type("L", (), {"read_structure": bl.READ_STRUCTURE_PRESETS["v2"]})),
+            V2_AMPLICON,
+        )
+
+    def test_audit_whitelist_of_a_custom_layout(self):
+        layout = load(make_config(self.root, samples={"ctrl": "A2:A12,B1:B12"}, excluded="A1"))
+        whitelist = qc.audit_whitelist(layout, kit="k", chemistry="c")
+        table = whitelist.barcode_table
+        self.assertEqual(
+            {rnd: int((table["bc_round"] == rnd).sum()) for rnd in (1, 2, 3)},
+            {1: 192, 2: 96, 3: 96},
+        )
+        self.assertEqual(set(table["stype"][table["bc_round"] == 1]), {"T", "R"})
+        self.assertEqual(set(table["stype"][table["bc_round"] > 1]), {"L"})
+        self.assertEqual(len(whitelist.sample_wells), 23)
+        self.assertNotIn("A1", whitelist.sample_wells)
+        # The kept namespace holds the sample wells and the excluded well.
+        self.assertEqual(whitelist.allowed_bc1_winds, frozenset(range(1, 25)))
+        self.assertEqual(whitelist.artifact_sha256, layout.whitelist_identity)
+        self.assertEqual(whitelist.amplicon_sequence, V3_AMPLICON)
+        self.assertEqual(whitelist.barcode_spans, ((0, 10), (50, 58), (30, 38), (10, 18)))
+        # The replica decoder accepts the table as it is.
+        corrector = make_policy_corrector(whitelist, 2, {})
+        self.assertEqual(len(corrector.sequences_by_round[1]), 192)
+
+    def test_labels_of_a_barcode_layout_config(self):
+        cfg = make_config(self.root)
+        layout = load(cfg)
+        self.assertEqual(qc.layout_labels(cfg, None, layout), ("barcode_layout", "v3"))
+        self.assertIsNone(qc.legacy_sample_well_spec(cfg))
+
+    @unittest.skipUnless(
+        (STOCK_DIR / "parse-n141_R1_v3_8.tsv").exists(),
+        "stock barcode sets not imported (scripts/import_stock_barcode_sets.py)",
+    )
+    def test_labels_of_a_legacy_kit_config(self):
+        cfg = {
+            "paths": {"output_dir": str(self.root / "output"), "fastq_dir": str(self.root)},
+            "splitpipe": {"kit": "WT", "chemistry": "v3", "sample_wells": "A1-B12"},
+            "libraries": [{"sublibrary_name": "C1", "gex_prefix": "C1", "sample_name": "Control"}],
+        }
+        layout = qc.config_layout(cfg, None, "C1")
+        self.assertEqual(qc.layout_labels(cfg, None, layout), ("WT", 3))
+        self.assertEqual(qc.legacy_sample_well_spec(cfg), "A1-B12")
+        whitelist = qc.audit_whitelist(layout)
+        self.assertEqual(len(whitelist.sample_wells), 24)
+        self.assertEqual(whitelist.amplicon_sequence, V3_AMPLICON)
+
+    @unittest.skipUnless(
+        (STOCK_DIR / "parse-n141_R1_v3_8.tsv").exists(),
+        "stock barcode sets not imported (scripts/import_stock_barcode_sets.py)",
+    )
+    def test_well_spec_of_a_legacy_library_with_an_excluded_well(self):
+        """An excluded well inside A1-B12 makes the spec the explicit list."""
+        cfg = {
+            "paths": {"output_dir": str(self.root / "output"), "fastq_dir": str(self.root)},
+            "splitpipe": {"kit": "WT", "chemistry": "v3", "sample_wells": "A1-B12"},
+            "libraries": [
+                {
+                    "sublibrary_name": "C1",
+                    "gex_prefix": "C1",
+                    "sample_name": "Control",
+                    "excluded_round1_wells": {"wells": "A1", "reason": "other cell type"},
+                },
+                {"sublibrary_name": "C2", "gex_prefix": "C2", "sample_name": "Control"},
+            ],
+        }
+        explicit = qc.legacy_sample_well_spec(cfg, None, "C1")
+        self.assertNotEqual(explicit, "A1-B12")
+        wells = explicit.split(",")
+        self.assertEqual(len(wells), 23)
+        self.assertNotIn("A1", wells)
+        self.assertEqual(wells[0], "A2")
+        self.assertEqual(wells[-1], "B12")
+        # It is the sample the layout holds for the library.
+        layout = qc.config_layout(cfg, None, "C1")
+        self.assertEqual(len(qc.audit_whitelist(layout).sample_wells), 23)
+        # The library without exclusions keeps the configured text.
+        self.assertEqual(qc.legacy_sample_well_spec(cfg, None, "C2"), "A1-B12")
+        # Without a library the libraries disagree: no single text.
+        self.assertIsNone(qc.legacy_sample_well_spec(cfg))
+        # One library with the exclusion: unambiguous without a name.
+        single = {**cfg, "libraries": cfg["libraries"][:1]}
+        self.assertEqual(qc.legacy_sample_well_spec(single), explicit)
+        # An excluded well outside the sample range leaves the text unchanged.
+        outside = {
+            **cfg,
+            "libraries": [
+                {**cfg["libraries"][0], "excluded_round1_wells": {"wells": "H12", "reason": "x"}}
+            ],
+        }
+        self.assertEqual(qc.legacy_sample_well_spec(outside, None, "C1"), "A1-B12")
+        with self.assertRaises(KeyError):
+            qc.legacy_sample_well_spec(cfg, None, "C9")
+
+
+class AuditLibraryTest(unittest.TestCase):
+    """End to end on synthetic reads: native Step-1a directory, config layout."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def _reads(self, layout, n, rng):
+        round1 = [s for s, row in layout.rounds[1].by_sequence.items() if row.wind <= 24]
+        round2 = list(layout.rounds[2].by_sequence)
+        round3 = list(layout.rounds[3].by_sequence)
+        linkers = {linker.span[0]: linker.sequence for linker in layout.read_structure.linkers}
+        reads = []
+        for index in range(n):
+            umi = "".join(rng.choice("ACGT") for _ in range(10))
+            bc1, bc2, bc3 = rng.choice(round1[:4]), rng.choice(round2[:3]), rng.choice(round3[:3])
+            if index % 5 == 4:
+                bc2 = ("A" if bc2[0] != "A" else "C") + bc2[1:]  # one substitution
+            reads.append(umi + bc3 + linkers[18] + bc2 + linkers[38] + bc1)
+        return reads
+
+    def _write_fastq(self, path, sequences):
+        with gzip.open(path, "wt") as handle:
+            for index, sequence in enumerate(sequences):
+                handle.write(f"@r{index}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+
+    def test_audit_library_writes_every_product(self):
+        cfg = make_config(self.root)
+        config_path = self.root / "config.yaml"
+        config_path.write_text(yaml.safe_dump(cfg))
+        _folder, layout = write_native_step1a(cfg)
+        rng = random.Random(7)
+        fastq = self.root / "fastq"
+        fastq.mkdir()
+        for prefix in ("GEX_S1", "GUIDE_S1"):
+            reads = self._reads(layout, 60, rng)
+            self._write_fastq(fastq / f"{prefix}_L001_R2_001.fastq.gz", reads)
+            self._write_fastq(fastq / f"{prefix}_L001_R1_001.fastq.gz", ["ACGT" * 15] * 60)
+        output = Path(cfg["paths"]["output_dir"])
+        pd.DataFrame(
+            {"statistic": ["number_of_reads", "reads_valid_barcode"], "value": [100, 80]}
+        ).to_csv(output / "gex_S1" / "process" / "pre_align_stats.csv", index=False)
+        (output / "grna_barcodes").mkdir(parents=True)
+        (output / "grna_barcodes" / "S1_extraction_stats.yaml").write_text(
+            yaml.safe_dump({"S1": {"total_reads": 100, "reads_valid_barcode": 90}})
+        )
+        work = self.root / "work"
+        task_dir = qc.audit_library(
+            config_path, output, work, "S1", windows=((0, 20), (30, 60))
+        )
+        parity = pd.read_csv(task_dir / "barcode_contract_parity.csv")
+        self.assertEqual(list(parity.columns), list(bc.LAYOUT_PARITY_COLUMNS))
+        self.assertTrue(parity["sequence_mapping_match"].all())
+        self.assertEqual(set(parity["contract_stage"]), {"pilot_step2_runtime"})
+        summary = pd.read_csv(task_dir / "barcode_rejection_summary.csv")
+        self.assertEqual(int(summary["read_count"].sum()), 100)  # 2 arms x 50 records
+        self.assertIn("valid_native", set(summary["category"]))
+        policy = pd.read_csv(task_dir / "barcode_policy_grid.csv")
+        self.assertEqual(set(policy["whitelist_source"]), {"Step1a", "Step2_runtime"})
+        wells = pd.read_csv(task_dir / "barcode_well_balance.csv", dtype={"bc1_wind": str})
+        self.assertTrue(wells["in_allowed_namespace"].all())
+        manifest = json.loads((task_dir / "manifest.json").read_text())
+        self.assertEqual(manifest["contract_sha256"], layout.whitelist_identity)
+        self.assertEqual(manifest["allowed_bc1_winds"], 24)
+        for name in qc.FAILURE_ORDER[:1]:
+            self.assertIn(name, set(summary["category"]))
 
 
 class BarcodeWindowTest(unittest.TestCase):
     def test_windows_are_deterministic(self):
-        self.assertEqual(
-            parse_windows("0:2,4:6"),
-            ((0, 2), (4, 6)),
-        )
+        self.assertEqual(parse_windows("0:2,4:6"), ((0, 2), (4, 6)))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "r2.fastq.gz"
             with gzip.open(path, "wt") as handle:
                 for index in range(6):
-                    handle.write(
-                        f"@read{index}\nAAAA{index % 4}\n+\nIIIIII\n"
-                    )
+                    handle.write(f"@read{index}\nAAAA{index % 4}\n+\nIIIII\n")
             first = read_r2_windows([path], ((0, 2), (4, 6)))
             second = read_r2_windows([path], ((0, 2), (4, 6)))
             self.assertEqual(first, second)
             self.assertEqual([row[0] for row in first], ["0:2", "0:2", "4:6", "4:6"])
+
+    def test_r2_paths_come_from_the_fastq_resolver(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cfg = make_config(root)
+            fastq = root / "fastq"
+            fastq.mkdir()
+            for name in ("GEX_S1_L001_R1_001.fastq.gz", "GEX_S1_L001_R2_001.fastq.gz"):
+                (fastq / name).write_bytes(b"")
+            paths = qc.resolve_r2_paths(cfg, "S1", "GEX")
+            self.assertEqual([path.name for path in paths], ["GEX_S1_L001_R2_001.fastq.gz"])
+            with self.assertRaises(ValueError):
+                qc.resolve_r2_paths(cfg, "S1", "other")
 
 
 if __name__ == "__main__":

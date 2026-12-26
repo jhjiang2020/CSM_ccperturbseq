@@ -8,9 +8,32 @@ Pipeline:
   3. Match gRNA/iBAR against reference using fast fuzzy matching
 
 Alignment backend:
-  - Uses `edlib` (bit-parallel Myers algorithm) if available — ~50x faster
-  - Falls back to pure-Python sliding-window Hamming if edlib is not installed
-  - Install via: pip install edlib
+  - Production runs require `edlib` (bit-parallel Myers algorithm): `main()`
+    stops at start-up when it cannot be imported, because the pure-Python
+    fallback finds the TSO with a different rule (Hamming distance, start at
+    most 20). Importing this module never needs edlib, so unit tests of its
+    functions run without it. Tests that run `main()` in an environment
+    without edlib set CSM_STEP3_TEST_WITHOUT_EDLIB=1; the step record then
+    names the `pure_python_test_only` backend.
+
+Determinism and records (B2C section 4.2,
+.agents/dev/native_gex_v3/cell_calling/BARCODE_TO_CELL_DESIGN.md):
+  - With several workers, chunks are written in submission order, so the
+    match file's rows do not depend on the worker count or on timing.
+  - Match and failed-read files are written through
+    `grna_io.deterministic_gzip_text` (no file name, time 0, fixed level,
+    temporary name then rename): identical content gives identical bytes.
+  - Per library, `<LIB>_grna_matches.record.json` (schema
+    `csm-grna-step-record`) beside the match file is removed before matching
+    and written last. It holds `grna_matching.compat`, the reference
+    fingerprint, the matching settings and the stamp of the Step 2 input.
+  - Legacy matcher rules (not the design-aware path): an observed iBAR that
+    is an exact match to any designed iBAR is never corrected to another
+    one; a foreign exact iBAR is written as itself with `ibar_decoupled`
+    true. Where one spacer is carried by two guide names, an exact iBAR
+    match decides the name. Every reference spacer of a guide name is held
+    by the spacer matcher. `grna_matching.compat: v2_1` restores the v2.1
+    rules for comparison.
 
 R1 Read Structure (CROPseq-multi / Parse Biosciences):
   ┌───────────────────────────────────────────────────────────────────┐
@@ -28,12 +51,14 @@ Usage:
 """
 
 import argparse
+import contextlib
+import itertools
 import json
 import os
 import sys
 import time
-from collections import Counter, defaultdict
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -41,16 +66,25 @@ import pandas as pd
 import yaml
 
 try:
-    from scripts.grna_preflight import check_ibar_reference, preflight_options, print_preflight
+    from scripts.grna_preflight import check_ibar_reference, preflight_options, print_preflight, step2_guide_layout
     from scripts.guide_design import DESIGN_COLUMNS, DesignMatcher, compile_design, emit_warnings, enabled, extract_unit
     from scripts.design_preflight import check_design
     from scripts import grna_recovery, relaxed_structure
 except ModuleNotFoundError:
-    from grna_preflight import check_ibar_reference, preflight_options, print_preflight
+    from grna_preflight import check_ibar_reference, preflight_options, print_preflight, step2_guide_layout
     from guide_design import DESIGN_COLUMNS, DesignMatcher, compile_design, emit_warnings, enabled, extract_unit
     from design_preflight import check_design
     import grna_recovery
     import relaxed_structure
+
+try:
+    import scripts.grna_io as grna_io
+    import scripts.pipeline_config as pipeline_config
+except ModuleNotFoundError as _error:
+    if _error.name not in ('scripts', 'scripts.grna_io', 'scripts.pipeline_config'):
+        raise
+    import grna_io
+    import pipeline_config
 
 
 def resolve_output_root(output_dir, output_namespace=None):
@@ -60,12 +94,37 @@ def resolve_output_root(output_dir, output_namespace=None):
     namespace = Path(output_namespace).expanduser()
     return namespace if namespace.is_absolute() else Path(output_dir) / namespace
 
-# Try to import edlib for fast alignment
+# edlib is optional at import (unit tests of the functions run without it) and
+# required by main() (`require_edlib`).
 try:
     import edlib
     HAS_EDLIB = True
 except ImportError:
     HAS_EDLIB = False
+
+EDLIB_TEST_BYPASS = 'CSM_STEP3_TEST_WITHOUT_EDLIB'
+
+
+def require_edlib():
+    """Return the alignment backend name; stop when edlib is missing.
+
+    A production run never falls back to the pure-Python TSO search, which
+    uses a different rule. Only a test that sets
+    CSM_STEP3_TEST_WITHOUT_EDLIB=1 may run main() without edlib; the backend
+    is then reported as `pure_python_test_only` and stored in the step record.
+    """
+    if HAS_EDLIB:
+        return 'edlib'
+    if os.environ.get(EDLIB_TEST_BYPASS) == '1':
+        print(f'WARNING: edlib is not importable; {EDLIB_TEST_BYPASS}=1 runs Step 3 with the '
+              'pure-Python TSO search. For tests only: the outputs are not production outputs.',
+              file=sys.stderr, flush=True)
+        return 'pure_python_test_only'
+    raise SystemExit(
+        f'ERROR: Step 3 requires the Python package edlib, which {sys.executable} cannot import. '
+        'Run Step 3 in the splitpipe environment (see .agents/platform/uger/site.md) or install '
+        'edlib there; without it the TSO search would follow a different rule.'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +274,9 @@ def hamming_distance(s1, s2, max_mm=None):
 # NeighborhoodMatcher: fast fuzzy lookup via precomputed neighborhoods
 # ---------------------------------------------------------------------------
 
+MATCH_WORK = {'comparisons': 0}
+
+
 class NeighborhoodMatcher:
     """Fast approximate string matcher.
 
@@ -335,6 +397,9 @@ class NeighborhoodMatcher:
         candidates = set()
         for offset in range(-self.max_dist, self.max_dist + 1):
             candidates.update(self.by_length.get(len(query) + offset, []))
+        # Work counter (reference sequences of the lengths searched); read
+        # and reset by the guide-layout check, never by matching itself.
+        MATCH_WORK['comparisons'] += len(candidates)
         candidates -= candidates_d1  # Don't re-check
 
         best_dist = self.max_dist + 1
@@ -748,6 +813,11 @@ def _init_worker(config_dict):
     _worker_state['seq_id_to_names'] = config_dict['seq_id_to_names']
     _worker_state['short_read_mode'] = config_dict.get('short_read_mode', False)
     _worker_state['save_failed_reads'] = config_dict.get('save_failed_reads', False)
+    # grna_matching.compat: None (current rules) or 'v2_1'. The designed-iBAR
+    # set is taken from the worker's own iBAR list, which the relaxed-structure
+    # policy may have replaced (relaxed_structure.apply_worker).
+    _worker_state['grna_matching_compat'] = config_dict.get('grna_matching_compat')
+    _worker_state['designed_ibars'] = frozenset(config_dict.get('ibar_seqs') or ())
 
     # Build matchers ONCE per worker
     _worker_state['grna_matcher'] = NeighborhoodMatcher(
@@ -781,14 +851,31 @@ def _init_worker(config_dict):
             )
 
 
+def _resolve_by_variant(candidate_names, variant, grna_name_to_position):
+    """The one candidate whose position is the scaffold variant, else None."""
+    if variant == 'AMBIGUOUS':
+        return None
+    matches = [n for n in candidate_names if grna_name_to_position.get(n) == variant]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _resolve_shared_grna(candidate_names, ibar_seq, variant, grna_to_ibars,
-                         grna_name_to_position, max_lev_ibar):
+                         grna_name_to_position, max_lev_ibar, designed_ibars=None):
     """Resolve a shared gRNA sequence to the correct grna_name.
 
     When multiple grna_names share the same sequence (e.g., TLNRD1_A_1 at pos1
     and TLNRD1_B_1 at pos2), use iBAR and stem variant to disambiguate.
 
-    Strategy:
+    `designed_ibars` is the set of every designed iBAR (current rule); None
+    selects the v2.1 rule (`grna_matching.compat: v2_1`).
+
+    Current rule, when the observed iBAR is an exact match to a designed iBAR:
+      1. If exactly one candidate carries it, that candidate is the name
+         (`ibar_exact`), with that iBAR at distance 0.
+      2. Otherwise (a foreign iBAR, or one carried by several candidates) the
+         stem variant decides the name; no iBAR is returned, and the caller
+         writes the exact iBAR as observed.
+    Otherwise, and always under the v2.1 rule:
       1. Try within-guide iBAR match for each candidate — if exactly one
          candidate has an iBAR match, use it (iBARs don't overlap across positions)
       2. Otherwise, filter by stem variant (position == variant)
@@ -797,6 +884,15 @@ def _resolve_shared_grna(candidate_names, ibar_seq, variant, grna_to_ibars,
         (grna_name, resolution_method, ibar_guide, ibar_dist_guide)
         or (None, 'unresolved', None, None) if cannot resolve
     """
+    if designed_ibars is not None and ibar_seq in designed_ibars:
+        owners = [n for n in candidate_names if ibar_seq in grna_to_ibars.get(n, ())]
+        if len(owners) == 1:
+            return owners[0], 'ibar_exact', ibar_seq, 0
+        name = _resolve_by_variant(candidate_names, variant, grna_name_to_position)
+        if name is not None:
+            return name, 'variant', None, None
+        return None, 'unresolved', None, None
+
     # 1. Try iBAR-based disambiguation
     ibar_matches = []
     for name in candidate_names:
@@ -899,6 +995,8 @@ def _process_rows_baseline(rows):
     short_read_mode = ws.get('short_read_mode', False)
     truncated_matchers = ws.get('truncated_matchers', {})
     save_failed = ws.get('save_failed_reads', False)
+    # None restores the v2.1 iBAR rules (grna_matching.compat: v2_1).
+    designed_ibars = None if ws.get('grna_matching_compat') else ws.get('designed_ibars', frozenset())
 
     stats = Counter()
     results = []
@@ -1087,7 +1185,8 @@ def _process_rows_baseline(rows):
             stats['shared_grna_hit'] += 1
             grna_name, resolution, ibar_guide, ibar_dist_guide = _resolve_shared_grna(
                 grna_match_result, ibar_seq, variant,
-                grna_to_ibars, grna_name_to_position, max_lev_ibar
+                grna_to_ibars, grna_name_to_position, max_lev_ibar,
+                designed_ibars=designed_ibars,
             )
             if grna_name is None:
                 stats['shared_grna_unresolved'] += 1
@@ -1135,8 +1234,12 @@ def _process_rows_baseline(rows):
                 discarded.append((read_id, bc_wells, bc_bci, umi, r1_seq, grna_seq, ibar_seq, 'grna_name_not_in_ref'))
             continue
 
-        # Within-guide iBAR match (skip if already done during shared-gRNA resolution)
-        if ibar_guide is None:
+        exact_designed_ibar = designed_ibars is not None and ibar_seq in designed_ibars
+
+        # Within-guide iBAR match (skip if already done during shared-gRNA
+        # resolution, or when the observed iBAR is an exact designed iBAR,
+        # which is never corrected under the current rule)
+        if ibar_guide is None and not exact_designed_ibar:
             guide_ibars = grna_to_ibars.get(grna_name, [])
             ibar_guide, ibar_dist_guide = _match_ibar_within_guide(
                 ibar_seq, guide_ibars, max_lev_ibar
@@ -1144,7 +1247,17 @@ def _process_rows_baseline(rows):
 
         # Determine corrected iBAR and decoupling status
         ibar_decoupled = False
-        if ibar_guide is not None:
+        if exact_designed_ibar:
+            # Current rule: an exact match to any designed iBAR is kept. A
+            # foreign one is written as observed and flagged, so Step 4 forms
+            # a group with no designed construct.
+            ibar_seq_corrected = ibar_seq
+            ibar_dist = 0
+            if ibar_seq not in grna_to_ibars.get(grna_name, ()):
+                ibar_decoupled = True
+                stats['ibar_decoupled'] += 1
+                stats['ibar_exact_foreign'] += 1
+        elif ibar_guide is not None:
             # Within-guide match found — this is the definitive correction
             ibar_seq_corrected = ibar_guide
             ibar_dist = ibar_dist_guide
@@ -1293,25 +1406,27 @@ def _chunk_generator(barcode_tsv_path, chunk_size, include_quality=False):
 
 
 def _bounded_results(executor, function, items, max_pending):
-    """Bound queued work AND completed results while the parent writes output."""
+    """Yield `function(item)` for each item, in submission order.
+
+    At most `max_pending` items are submitted and not yet yielded, which
+    bounds both queued work and completed results held while the parent
+    writes output. Results come out in the order of `items`, whatever order
+    the workers finish in, so the output does not depend on the worker count
+    or on timing (B2C section 4.2). A worker error is raised when its item is
+    reached.
+    """
     if max_pending < 1:
         raise ValueError('max_pending must be positive')
     iterator = iter(items)
+    pending = deque(executor.submit(function, item)
+                    for item in itertools.islice(iterator, max_pending))
     sentinel = object()
-    pending = set()
-    for _ in range(max_pending):
-        item = next(iterator, sentinel)
-        if item is sentinel:
-            break
-        pending.add(executor.submit(function, item))
     while pending:
-        done, pending = wait(pending, return_when=FIRST_COMPLETED)
-        while done:
-            future = done.pop()
-            yield future.result()
-            item = next(iterator, sentinel)
-            if item is not sentinel:
-                pending.add(executor.submit(function, item))
+        future = pending.popleft()
+        yield future.result()
+        item = next(iterator, sentinel)
+        if item is not sentinel:
+            pending.append(executor.submit(function, item))
 
 
 # ---------------------------------------------------------------------------
@@ -1350,6 +1465,36 @@ FAILED_COLS = [
 ]
 
 
+def failed_reads_path(output_path):
+    """Path of the failed-read file that accompanies a match file."""
+    output_path = str(output_path)
+    discarded_path = output_path.replace('_grna_matches.tsv', '_grna_failed.tsv')
+    if discarded_path == output_path:
+        # Fallback if naming pattern didn't match
+        discarded_path = output_path.replace('.tsv', '_failed.tsv')
+    return discarded_path
+
+
+STEP_RECORD_SUFFIX = grna_io.MATCH_RECORD_SUFFIX
+
+
+def step_record_path(match_dir, library):
+    """Per-library gRNA-arm step record beside the match file (B2C section 4.2).
+
+    Step 3 writes it for its match file; Step 1c rewrites it for the match
+    files it installs in its own namespace. The name rule is
+    ``grna_io.match_record_path``.
+    """
+    return grna_io.match_record_path(Path(match_dir) / f'{library}_grna_matches.tsv.gz', library)
+
+
+def _open_text_output(path):
+    """Atomic text output: deterministic gzip for `.gz`, plain text otherwise."""
+    if str(path).endswith('.gz'):
+        return grna_io.deterministic_gzip_text(path)
+    return grna_io.atomic_text(path)
+
+
 def process_library(barcode_tsv_path, output_path, config_dict, n_processes=1,
                     chunk_size=100_000):
     """Process one library with optional multiprocessing.
@@ -1361,6 +1506,12 @@ def process_library(barcode_tsv_path, output_path, config_dict, n_processes=1,
       - Results are written incrementally to avoid accumulating everything
         in memory.
       - Progress output in both single and multi-process modes.
+
+    Chunks are written in submission order, so the rows of the match file do
+    not depend on the worker count. Outputs go to temporary names and are
+    renamed on success (gzip with no file name and time 0); a failed run
+    leaves any earlier file untouched. A stale failed-read file is removed
+    when `save_failed_reads` is off.
     """
     t_start = time.time()
     if n_processes < 1 or chunk_size < 1:
@@ -1384,115 +1535,245 @@ def process_library(barcode_tsv_path, output_path, config_dict, n_processes=1,
         output_cols = output_cols + (relaxed_structure.COLUMNS if config_dict["recovery_options"].get("shared") else RECOVERY_COLUMNS)
 
     # Failed reads output path (companion to main output)
-    discarded_path = None
-    if save_failed:
-        discarded_path = output_path.replace('_grna_matches.tsv', '_grna_failed.tsv')
-        if discarded_path == output_path:
-            # Fallback if naming pattern didn't match
-            discarded_path = output_path.replace('.tsv', '_failed.tsv')
+    discarded_path = failed_reads_path(output_path)
+    if not save_failed:
+        if os.path.exists(discarded_path):
+            os.remove(discarded_path)
+            print(f"  Removed stale failed-read file (grna_matching.save_failed_reads is off): "
+                  f"{discarded_path}")
+        discarded_path = None
 
-    # Helper to open output file (gzip or plain)
-    import gzip as _gzip
-    def _open_out(path):
-        if path.endswith('.gz'):
-            return _gzip.open(path, 'wt')
-        return open(path, 'w')
+    include_quality = bool(config_dict.get('recovery_contract'))
+    with contextlib.ExitStack() as stack:
+        fout = stack.enter_context(_open_text_output(output_path))
+        fout_failed = stack.enter_context(_open_text_output(discarded_path)) if save_failed else None
+        fout.write('\t'.join(output_cols) + '\n')
+        if fout_failed:
+            fout_failed.write('\t'.join(FAILED_COLS) + '\n')
 
-    if n_processes == 1:
-        # Single-process: use _init_worker once, then stream chunks
-        _worker_state.clear()
-        _init_worker(config_dict)
+        chunk_iter = _chunk_generator(barcode_tsv_path, chunk_size, include_quality)
+        if n_processes == 1:
+            # Single-process: use _init_worker once, then stream chunks
+            _worker_state.clear()
+            _init_worker(config_dict)
+            chunk_results = map(_process_rows, chunk_iter)
+        else:
+            # Bound pending chunks so a fast reader/worker cannot outrun gzip
+            # output; results are taken in submission order. The pool is shut
+            # down before the output files are finalised (ExitStack is LIFO).
+            pool = ProcessPoolExecutor(max_workers=n_processes,
+                                       initializer=_init_worker,
+                                       initargs=(config_dict,))
+            stack.callback(pool.shutdown, wait=True, cancel_futures=True)
+            chunk_results = _bounded_results(pool, _process_rows, chunk_iter,
+                                             max_pending=2 * n_processes)
 
-        fout = _open_out(output_path)
-        fout_failed = _open_out(discarded_path) if save_failed else None
-        try:
-            fout.write('\t'.join(output_cols) + '\n')
-            if fout_failed:
-                fout_failed.write('\t'.join(FAILED_COLS) + '\n')
+        for chunks_done, (results, discarded, stats) in enumerate(chunk_results, 1):
+            total_stats += stats
 
-            for i, rows in enumerate(_chunk_generator(barcode_tsv_path, chunk_size, bool(config_dict.get('recovery_contract')))):
-                results, discarded, stats = _process_rows(rows)
-                total_stats += stats
+            # Write results immediately
+            for r in results:
+                fout.write('\t'.join(str(x) for x in r) + '\n')
+            n_results_total += len(results)
 
-                # Write results immediately
-                for r in results:
-                    fout.write('\t'.join(str(x) for x in r) + '\n')
-                n_results_total += len(results)
+            # Write failed reads
+            if fout_failed and discarded:
+                for d in discarded:
+                    fout_failed.write('\t'.join(str(x) for x in d) + '\n')
+                n_discarded_total += len(discarded)
 
-                # Write failed reads
-                if fout_failed and discarded:
-                    for d in discarded:
-                        fout_failed.write('\t'.join(str(x) for x in d) + '\n')
-                    n_discarded_total += len(discarded)
-
-                processed = total_stats['total_reads']
-                elapsed = time.time() - t_start
-                rate = processed / elapsed if elapsed > 0 else 0
-                matched = total_stats['exact_match'] + total_stats['fuzzy_match'] + total_stats['grna_only_match'] + total_stats.get('recovery_added_reads', 0)
-                match_pct = matched / processed * 100 if processed > 0 else 0
-                print(f"    Chunk {i+1}: {processed:,} reads "
+            processed = total_stats['total_reads']
+            elapsed = time.time() - t_start
+            rate = processed / elapsed if elapsed > 0 else 0
+            matched = (total_stats['exact_match'] + total_stats['fuzzy_match'] +
+                       total_stats['grna_only_match'] + total_stats.get('recovery_added_reads', 0))
+            match_pct = matched / processed * 100 if processed > 0 else 0
+            if n_processes == 1:
+                print(f"    Chunk {chunks_done}: {processed:,} reads "
                       f"({rate:,.0f}/s, {match_pct:.1f}% matched)", flush=True)
-        finally:
-            fout.close()
-            if fout_failed:
-                fout_failed.close()
-    else:
-        # Bound pending chunks so a fast reader/worker cannot outrun gzip output.
-        pool = ProcessPoolExecutor(max_workers=n_processes,
-                                   initializer=_init_worker,
-                                   initargs=(config_dict,))
-        fout = _open_out(output_path)
-        fout_failed = _open_out(discarded_path) if save_failed else None
-        try:
-            fout.write('\t'.join(output_cols) + '\n')
-            if fout_failed:
-                fout_failed.write('\t'.join(FAILED_COLS) + '\n')
-
-            chunks_done = 0
-            chunk_iter = _chunk_generator(barcode_tsv_path, chunk_size, bool(config_dict.get('recovery_contract')))
-
-            for results, discarded, stats in _bounded_results(
-                pool, _process_rows, chunk_iter, max_pending=2 * n_processes
-            ):
-                total_stats += stats
-                chunks_done += 1
-
-                for r in results:
-                    fout.write('\t'.join(str(x) for x in r) + '\n')
-                n_results_total += len(results)
-
-                # Write failed reads
-                if fout_failed and discarded:
-                    for d in discarded:
-                        fout_failed.write('\t'.join(str(x) for x in d) + '\n')
-                    n_discarded_total += len(discarded)
-
+            elif chunks_done == 1 or chunks_done % 10 == 0:
                 # Report the first completed chunk, then every 10 chunks.
-                if chunks_done == 1 or chunks_done % 10 == 0:
-                    processed = total_stats['total_reads']
-                    elapsed = time.time() - t_start
-                    rate = processed / elapsed if elapsed > 0 else 0
-                    matched = (total_stats['exact_match'] +
-                               total_stats['fuzzy_match'] +
-                               total_stats['grna_only_match'] + total_stats.get('recovery_added_reads', 0))
-                    match_pct = matched / processed * 100 if processed > 0 else 0
-                    print(f"    Chunks {chunks_done}: "
-                          f"{processed:,} reads ({rate:,.0f}/s, "
-                          f"{match_pct:.1f}% matched)", flush=True)
-        finally:
-            fout.close()
-            if fout_failed:
-                fout_failed.close()
-            pool.shutdown(wait=True, cancel_futures=True)
+                print(f"    Chunks {chunks_done}: "
+                      f"{processed:,} reads ({rate:,.0f}/s, "
+                      f"{match_pct:.1f}% matched)", flush=True)
 
     elapsed = time.time() - t_start
     print(f"  Completed in {elapsed:.1f}s "
-          f"({total_stats['total_reads']/elapsed:,.0f} reads/s)")
+          f"({total_stats['total_reads']/elapsed if elapsed > 0 else 0:,.0f} reads/s)")
     print(f"  Wrote {n_results_total:,} matched reads to {output_path}")
     if save_failed:
         print(f"  Wrote {n_discarded_total:,} failed reads to {discarded_path}")
 
     return total_stats
+
+
+def _has_guide_arm(lib):
+    """A library has a dedicated guide arm when its gRNA FASTQs are configured."""
+    return bool(lib.get('grna_prefix') or lib.get('grna_fastqs'))
+
+
+def _step2_input(output_dir, lib_name, barcode_input=None):
+    """The Step 2 barcode file of a library (`.tsv.gz`, else legacy `.tsv`)."""
+    if barcode_input:
+        return str(Path(barcode_input).expanduser().resolve())
+    barcode_tsv = os.path.join(output_dir, 'grna_barcodes', f"{lib_name}_barcodes.tsv.gz")
+    if not os.path.exists(barcode_tsv):
+        legacy = os.path.join(output_dir, 'grna_barcodes', f"{lib_name}_barcodes.tsv")
+        if os.path.exists(legacy):
+            return legacy
+    return barcode_tsv
+
+
+def _ints(values):
+    return [int(value) for value in values or ()]
+
+
+def _record_settings(cfg, compat, alignment_backend, config_dict, shared_policy):
+    """Settings block of the Step 3 step record (B2C section 4.2).
+
+    `compat` is `grna_matching.compat` (None or 'v2_1'); `matcher_rules`
+    names the rules that produced the rows. The reference fingerprint is the
+    content hash of `paths.grna_reference` plus the fingerprints of the
+    design contract, the shared relaxed-structure policy and the recovery
+    policy in effect.
+    """
+    design = config_dict.get('design_contract')
+    recovery_policy = config_dict.get('recovery_policy') if config_dict.get('recovery_contract') else None
+    reference_path = cfg['paths']['grna_reference']
+    if design:
+        rules = 'design_aware'
+    else:
+        rules = 'v2_1' if compat else 'current'
+    return {
+        'compat': compat,
+        'matcher_rules': rules,
+        'alignment_backend': alignment_backend,
+        'reference': {
+            'path': str(Path(reference_path).expanduser().resolve()),
+            'content_sha256': grna_io.content_sha256(reference_path),
+            'design_fingerprint': design.get('fingerprint') if design else None,
+            'relaxed_policy_fingerprint': shared_policy['fingerprint'] if shared_policy else None,
+            'recovery_policy_fingerprint': (recovery_policy or {}).get('fingerprint'),
+        },
+        'grna_matching': cfg.get('grna_matching'),
+        'grna_structure': cfg.get('grna_structure'),
+        'grna_recovery': cfg.get('grna_recovery'),
+        'guide_design': cfg.get('guide_design'),
+        'effective': {
+            'grna_lengths': _ints(config_dict.get('grna_lengths')),
+            'ibar_length': int(config_dict.get('ibar_length') or 0),
+            'max_lev_grna': int(config_dict['max_lev_grna']),
+            'max_lev_ibar': int(config_dict['max_lev_ibar']),
+            'anchor_max_mm': int(config_dict['anchor_max_mm']),
+            'tso_max_dist': int(config_dict['tso_max_dist']),
+            'single_guide_mode': bool(config_dict.get('single_guide_mode')),
+            'short_read_mode': bool(config_dict.get('short_read_mode')),
+            'truncated_lengths': _ints(config_dict.get('truncated_lengths')),
+            'save_failed_reads': bool(config_dict.get('save_failed_reads')),
+        },
+    }
+
+
+def _grna_dedup(ref_df, design_contract=None, compat=None):
+    """Reference rows the spacer matcher holds.
+
+    Legacy path: every (name, spacer) pair is held, so a guide name that
+    carries two spacers is found by either. grna_matching.compat: v2_1
+    restores the v2.1 rule, which kept only the first spacer of each name.
+    The design-aware path holds every distinct spacer once.
+    """
+    if design_contract:
+        return ref_df.drop_duplicates('grna_seq')
+    if compat:
+        return ref_df.drop_duplicates('grna_name')
+    return ref_df.drop_duplicates(['grna_name', 'grna_seq'])
+
+
+def build_matching_config(cfg, ref_df, design_contract=None, *, compat=None):
+    """The matcher configuration that `main()` hands to `_init_worker`.
+
+    Built from `grna_structure`, `grna_matching` and the reference table
+    `ref_df` (as `load_reference` returns it, or the design contract's rows).
+    `compat` is `grna_matching.compat` (None or 'v2_1'). No output is printed
+    and nothing is read from disk. `truncated_lengths` is empty (short-read
+    mode samples them per library); `save_failed_reads` is the config's value.
+    The guide-layout check (`scripts/guide_layout.py`) builds the same
+    configuration for the layouts it measures.
+    """
+    gs = cfg['grna_structure']
+    gm = cfg['grna_matching']
+    single_guide_mode = gs.get('single_guide_mode', False)
+    tso_seq = gs['fixed_seq_1']
+    stem1 = gs['fixed_seq_2']
+    stem2 = gs.get('fixed_seq_3', None) if not single_guide_mode else None
+    tracr1 = gs.get('fixed_seq_4', None)
+    tracr2 = gs.get('fixed_seq_5', None) if not single_guide_mode else None
+    grna_lengths = gs.get('grna_lengths', design_contract['grna_lengths'] if design_contract else [20, 21])
+    ibar_length = gs.get('ibar_length', 7)
+    if design_contract:
+        grna_lengths = design_contract['grna_lengths']
+        ibar_length = max(length for profile in design_contract['profiles'].values() for length in profile['ibar_lengths'])
+    anchor_max_mm = gs['fixed_seq_max_mismatches']
+    tso_max_dist = gs.get('tso_max_edit_dist', 3)
+    # Short-read mode: single-guide + no iBAR
+    short_read_mode = single_guide_mode and ibar_length == 0 and not design_contract
+
+    # Build lookups
+    combined_lookup = {}
+    ref_grna_to_target = {}
+    legacy_reference = ref_df.iloc[:0] if design_contract else ref_df
+    for _, row in legacy_reference.iterrows():
+        combined_lookup[(row['grna_seq'], row['ibar_seq'])] = (
+            row['grna_name'], row['target_gene'],
+            row.get('pair_id', ''), row.get('target_combo', ''),
+        )
+        ref_grna_to_target[row['grna_name']] = row['target_gene']
+
+    # Build per-gRNA iBAR lookup for within-guide matching
+    grna_to_ibars = defaultdict(list)
+    for _, row in legacy_reference.iterrows():
+        grna_to_ibars[row['grna_name']].append(row['ibar_seq'])
+    grna_to_ibars = dict(grna_to_ibars)  # convert for pickle efficiency
+
+    # Build grna_name → position mapping (for stem-variant disambiguation)
+    grna_name_to_position = {}
+    for _, row in legacy_reference.iterrows():
+        grna_name_to_position[row['grna_name']] = row['position']
+
+    # Deduplicate gRNA sequences for NeighborhoodMatcher efficiency
+    # Map each unique seq to an internal seq_id, and track all grna_names it belongs to.
+    grna_dedup = _grna_dedup(ref_df, design_contract, compat)
+    grna_seq_to_names = defaultdict(list)
+    for _, row in grna_dedup.iterrows():
+        grna_seq_to_names[row['grna_seq']].append(row['grna_name'])
+
+    unique_grna_seqs = list(grna_seq_to_names.keys())
+    unique_seq_ids = list(range(len(unique_grna_seqs)))
+    seq_id_to_names = {i: names for i, names in zip(unique_seq_ids, grna_seq_to_names.values())}
+
+    ibar_seqs = [] if design_contract else ref_df['ibar_seq'].unique().tolist()
+
+    return {
+        'design_contract': design_contract,
+        'tso_seq': tso_seq, 'stem1': stem1, 'stem2': stem2,
+        'tracr1': tracr1, 'tracr2': tracr2,
+        'grna_lengths': grna_lengths, 'ibar_length': ibar_length,
+        'anchor_max_mm': anchor_max_mm, 'tso_max_dist': tso_max_dist,
+        'max_lev_grna': gm['max_lev_dist'],
+        'max_lev_ibar': gm['max_lev_dist_ibar'],
+        'grna_seqs': unique_grna_seqs, 'grna_names': unique_seq_ids,
+        'seq_id_to_names': seq_id_to_names,
+        'ibar_seqs': ibar_seqs, 'ibar_names': ibar_seqs,
+        'combined_lookup': combined_lookup,
+        'ref_grna_to_target': ref_grna_to_target,
+        'grna_to_ibars': grna_to_ibars,
+        'grna_name_to_position': grna_name_to_position,
+        'single_guide_mode': single_guide_mode,
+        'short_read_mode': short_read_mode,
+        'truncated_lengths': [],  # populated per-library via sampling
+        'save_failed_reads': gm.get('save_failed_reads', False),
+        'grna_matching_compat': compat,
+    }
 
 
 def main():
@@ -1521,12 +1802,21 @@ def main():
         help=("Output root for this source. Relative paths are below paths.output_dir; "
               "default keeps the historical output layout."),
     )
+    parser.add_argument(
+        "--allow-missing-library", action="store_true",
+        help=("Skip a library with a configured guide arm whose Step 2 barcode file is "
+              "missing instead of stopping. The skip is written to the library's step "
+              "record and to the matching statistics."),
+    )
     args = parser.parse_args()
     if args.preflight_fastq and (not args.preflight_only or args.barcode_input):
         parser.error('--preflight-fastq requires --preflight-only and cannot use --barcode-input')
+    alignment_backend = require_edlib()
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
+    # grna_matching.compat: None or 'v2_1'; an error with a guide design.
+    compat = pipeline_config.guide_options(cfg)['grna_matching_compat']
 
     recovery_path = (cfg.get('grna_recovery') or {}).get('resolved_contract')
     if recovery_path and not Path(recovery_path).expanduser().is_absolute():
@@ -1559,24 +1849,24 @@ def main():
     if n_processes < 1 or args.chunk_size < 1:
         parser.error('--n_processes and --chunk_size must be positive')
 
-    single_guide_mode = gs.get('single_guide_mode', False)
-    tso_seq = gs['fixed_seq_1']
-    stem1 = gs['fixed_seq_2']
-    stem2 = gs.get('fixed_seq_3', None) if not single_guide_mode else None
-    tracr1 = gs.get('fixed_seq_4', None)
-    tracr2 = gs.get('fixed_seq_5', None) if not single_guide_mode else None
-    grna_lengths = gs.get('grna_lengths', design_contract['grna_lengths'] if design_contract else [20, 21])
-    ibar_length = gs.get('ibar_length', 7)
-    if design_contract:
-        grna_lengths = design_contract['grna_lengths']
-        ibar_length = max(length for profile in design_contract['profiles'].values() for length in profile['ibar_lengths'])
-    anchor_max_mm = gs['fixed_seq_max_mismatches']
-    tso_max_dist = gs.get('tso_max_edit_dist', 3)
+    # The matcher configuration (lookups and settings handed to every worker).
+    config_dict = build_matching_config(cfg, ref_df, design_contract, compat=compat)
+    tso_seq = config_dict['tso_seq']
+    stem1 = config_dict['stem1']
+    tracr1 = config_dict['tracr1']
+    grna_lengths = config_dict['grna_lengths']
+    ibar_length = config_dict['ibar_length']
+    anchor_max_mm = config_dict['anchor_max_mm']
+    tso_max_dist = config_dict['tso_max_dist']
 
     print(f"\n{'='*60}")
     print(f"  Step 3: gRNA + iBAR Matching")
     print(f"{'='*60}")
-    print(f"  Alignment backend: {'edlib (C/bit-parallel)' if HAS_EDLIB else 'pure Python (slower — install edlib for ~50x speedup)'}")
+    print(f"  Alignment backend: {'edlib (C/bit-parallel)' if HAS_EDLIB else 'pure Python (test only; ' + EDLIB_TEST_BYPASS + '=1)'}")
+    if design_contract:
+        print("  Matcher rules: design-aware (grna_matching.compat does not apply)")
+    else:
+        print(f"  Matcher rules: {'v2.1 (grna_matching.compat: v2_1)' if compat else 'current (exact designed iBAR kept; every spacer held)'}")
     print(f"  R1 structure: variable_offset + TSO({len(tso_seq)}) + gRNA({grna_lengths}) "
           f"+ stem({len(stem1)}) + iBAR({ibar_length}) + tracr({len(tracr1)})")
     print(f"  TSO max edit dist: {tso_max_dist}")
@@ -1586,8 +1876,8 @@ def main():
     print(f"  Processes: {n_processes}")
     print(f"  Save failed reads: {gm.get('save_failed_reads', False)}")
 
-    # Detect short-read mode: single-guide + no iBAR
-    short_read_mode = single_guide_mode and ibar_length == 0 and not design_contract
+    # Short-read mode: single-guide + no iBAR (set by build_matching_config)
+    short_read_mode = config_dict['short_read_mode']
     if short_read_mode:
         print(f"  ⚡ Short-read mode: ENABLED (single-guide, no iBAR)")
         # One-time warning about partial stem mismatch overrides
@@ -1605,40 +1895,10 @@ def main():
         print(f"  Short-read mode: disabled")
     print()
 
-    # Build lookups
-    combined_lookup = {}
-    ref_grna_to_target = {}
-    legacy_reference = ref_df.iloc[:0] if design_contract else ref_df
-    for _, row in legacy_reference.iterrows():
-        combined_lookup[(row['grna_seq'], row['ibar_seq'])] = (
-            row['grna_name'], row['target_gene'],
-            row.get('pair_id', ''), row.get('target_combo', ''),
-        )
-        ref_grna_to_target[row['grna_name']] = row['target_gene']
-
-    # Build per-gRNA iBAR lookup for within-guide matching
-    grna_to_ibars = defaultdict(list)
-    for _, row in legacy_reference.iterrows():
-        grna_to_ibars[row['grna_name']].append(row['ibar_seq'])
-    grna_to_ibars = dict(grna_to_ibars)  # convert for pickle efficiency
-
-    # Build grna_name → position mapping (for stem-variant disambiguation)
-    grna_name_to_position = {}
-    for _, row in legacy_reference.iterrows():
-        grna_name_to_position[row['grna_name']] = row['position']
-
-    # Deduplicate gRNA sequences for NeighborhoodMatcher efficiency
-    # Map each unique seq to an internal seq_id, and track all grna_names it belongs to.
-    grna_dedup = ref_df.drop_duplicates('grna_seq') if design_contract else ref_df.drop_duplicates('grna_name')
-    grna_seq_to_names = defaultdict(list)
-    for _, row in grna_dedup.iterrows():
-        grna_seq_to_names[row['grna_seq']].append(row['grna_name'])
-        
-    unique_grna_seqs = list(grna_seq_to_names.keys())
-    unique_seq_ids = list(range(len(unique_grna_seqs)))
-    seq_id_to_names = {i: names for i, names in zip(unique_seq_ids, grna_seq_to_names.values())}
-
-    ibar_seqs = [] if design_contract else ref_df['ibar_seq'].unique().tolist()
+    grna_dedup = _grna_dedup(ref_df, design_contract, compat)
+    unique_grna_seqs = config_dict['grna_seqs']
+    ibar_seqs = config_dict['ibar_seqs']
+    grna_to_ibars = config_dict['grna_to_ibars']
 
     # Detect shared gRNA sequences
     grna_seq_counts = grna_dedup.groupby('grna_seq')['grna_name'].count()
@@ -1664,27 +1924,6 @@ def main():
         print(f"    Per-gRNA iBAR groups: {len(grna_to_ibars)} "
               f"(avg {sum(len(v) for v in grna_to_ibars.values())/len(grna_to_ibars):.1f} iBARs/gRNA)")
 
-    config_dict = {
-        'design_contract': design_contract,
-        'tso_seq': tso_seq, 'stem1': stem1, 'stem2': stem2,
-        'tracr1': tracr1, 'tracr2': tracr2,
-        'grna_lengths': grna_lengths, 'ibar_length': ibar_length,
-        'anchor_max_mm': anchor_max_mm, 'tso_max_dist': tso_max_dist,
-        'max_lev_grna': gm['max_lev_dist'],
-        'max_lev_ibar': gm['max_lev_dist_ibar'],
-        'grna_seqs': unique_grna_seqs, 'grna_names': unique_seq_ids,
-        'seq_id_to_names': seq_id_to_names,
-        'ibar_seqs': ibar_seqs, 'ibar_names': ibar_seqs,
-        'combined_lookup': combined_lookup,
-        'ref_grna_to_target': ref_grna_to_target,
-        'grna_to_ibars': grna_to_ibars,
-        'grna_name_to_position': grna_name_to_position,
-        'single_guide_mode': single_guide_mode,
-        'short_read_mode': short_read_mode,
-        'truncated_lengths': [],  # populated per-library via sampling
-        'save_failed_reads': gm.get('save_failed_reads', False),
-    }
-
     shared_policy = None
     if relaxed_structure.active(cfg) and not args.preflight_fastq:
         if args.preflight_only and not args.library and not args.barcode_input:
@@ -1708,24 +1947,71 @@ def main():
     output_dir = str(resolve_output_root(
         cfg['paths']['output_dir'], args.output_namespace
     ))
+    match_dir = Path(output_dir) / 'grna_matches'
     all_stats = {}
+
+    # Resolve every library's input first, so a missing Step 2 file stops the
+    # run before any library is rebuilt (B2C section 4.2: scheduler holds wait
+    # for a job to end, not to succeed, so this check stops a partial run).
+    # A library with neither a Step 2 file nor a configured guide arm
+    # (libraries[].grna_prefix / grna_fastqs, or named by --library) is
+    # skipped; any library with a Step 2 file is matched.
+    inputs = {}
+    missing_inputs = []
+    for lib in libraries:
+        lib_name = lib['sublibrary_name']
+        barcode_tsv = _step2_input(output_dir, lib_name, args.barcode_input)
+        if args.preflight_fastq:
+            inputs[lib_name] = barcode_tsv
+            continue
+        # A library named by --library is always expected to have a guide arm.
+        if not os.path.exists(barcode_tsv) and not (args.barcode_input or args.library
+                                                    or _has_guide_arm(lib)):
+            continue
+        inputs[lib_name] = barcode_tsv
+        if not os.path.exists(barcode_tsv):
+            if args.preflight_only:
+                raise FileNotFoundError(f'{barcode_tsv} not found; use --preflight-fastq to check raw R1 before Step 2.')
+            missing_inputs.append((lib_name, barcode_tsv))
+    if missing_inputs and not args.allow_missing_library:
+        for lib_name, _ in missing_inputs:
+            # The old record would certify matches made from an earlier input.
+            grna_io.remove_step_record(step_record_path(match_dir, lib_name))
+        listed = '; '.join(f'{name}: {path}' for name, path in missing_inputs)
+        source = ('the --barcode-input file' if args.barcode_input else
+                  'the Step 2 barcode file (run Step 2 for it first)')
+        raise SystemExit(
+            f'ERROR: {source} is missing for {len(missing_inputs)} library(ies) with a configured '
+            f'guide arm (libraries[].grna_prefix or grna_fastqs in {args.config}): {listed}. '
+            'Pass --allow-missing-library to skip them; the skip is recorded.'
+        )
 
     for lib in libraries:
         lib_name = lib['sublibrary_name']
-        # Support both .tsv.gz (preferred) and .tsv (legacy) input
-        if args.barcode_input:
-            barcode_tsv = str(Path(args.barcode_input).expanduser().resolve())
-        else:
-            barcode_tsv = os.path.join(output_dir, 'grna_barcodes', f"{lib_name}_barcodes.tsv.gz")
-            if not os.path.exists(barcode_tsv):
-                barcode_tsv = os.path.join(output_dir, 'grna_barcodes', f"{lib_name}_barcodes.tsv")
+        if lib_name not in inputs:
+            print(f"\n--- Library: {lib_name} --- no guide arm configured "
+                  f"(libraries[].grna_prefix / grna_fastqs) and no Step 2 file; skipped")
+            continue
+        barcode_tsv = inputs[lib_name]
+        record_path = step_record_path(match_dir, lib_name)
+        output_path = os.path.join(output_dir, 'grna_matches', f"{lib_name}_grna_matches.tsv.gz")
+        if not args.preflight_only:
+            # Remove first, write last: no record certifies a partial rebuild.
+            grna_io.remove_step_record(record_path)
         if not args.preflight_fastq and not os.path.exists(barcode_tsv):
-            if args.preflight_only:
-                raise FileNotFoundError(f'{barcode_tsv} not found; use --preflight-fastq to check raw R1 before Step 2.')
-            print(f"\n  WARNING: {barcode_tsv} not found — run Step 2 first!")
+            print(f"\n  WARNING: {barcode_tsv} not found; library {lib_name} skipped "
+                  "(--allow-missing-library); recorded in its step record")
+            settings = _record_settings(cfg, compat, alignment_backend, config_dict, shared_policy)
+            grna_io.write_step_record(
+                record_path, step='step3', library=lib_name, settings=settings,
+                inputs={'step2_barcodes': None, 'step2_barcodes_expected': barcode_tsv,
+                        'source': 'barcode_input' if args.barcode_input else 'step2'},
+                outputs={},
+                extra={'missing_input_allowed': True},
+            )
+            all_stats[lib_name] = {'missing_input_allowed': True, 'missing_input': barcode_tsv}
             continue
 
-        output_path = os.path.join(output_dir, 'grna_matches', f"{lib_name}_grna_matches.tsv.gz")
         print(f"\n--- Library: {lib_name} ---")
 
         if shared_policy:
@@ -1756,6 +2042,9 @@ def main():
                     barcode_tsv, ref_df[['grna_seq', 'ibar_seq']].itertuples(index=False, name=None),
                     config_dict, extract_grna_ibar, sample_reads=preflight_sample_reads,
                     fastq_paths=fastq_paths,
+                    # Step 2's guide-layout record (none before Step 2 or for --barcode-input).
+                    layout_record=(None if args.preflight_fastq or args.barcode_input
+                                   else step2_guide_layout(output_dir, lib_name)),
                 )
             preflight.update(library=lib_name, reference_path=cfg['paths']['grna_reference'],
                              configured_ibar_length=ibar_length)
@@ -1824,6 +2113,22 @@ def main():
         total = stats['total_reads']
         if shared_policy:
             relaxed_structure.write_completion(output_path, lib_name, shared_policy)
+        outputs = {'matches': output_path}
+        if config_dict.get('save_failed_reads', False):
+            outputs['failed_reads'] = failed_reads_path(output_path)
+        if design_contract:
+            outputs['design_contract'] = str(match_dir / f'{lib_name}_design.yaml')
+        grna_io.write_step_record(
+            record_path, step='step3', library=lib_name,
+            settings=_record_settings(cfg, compat, alignment_backend, config_dict, shared_policy),
+            inputs={'step2_barcodes': grna_io.output_stamp(barcode_tsv, record_path.parent),
+                    'source': 'barcode_input' if args.barcode_input else 'step2'},
+            outputs=outputs,
+            extra={'missing_input_allowed': False,
+                   'n_processes': int(n_processes), 'chunk_size': int(args.chunk_size),
+                   'statistics': {key: int(value) for key, value in sorted(stats.items())}},
+        )
+        print(f"  Step record: {record_path}")
         exact = stats.get('exact_match', 0)
         fuzzy = stats.get('fuzzy_match', 0)
         grna_only = stats.get('grna_only_match', 0)

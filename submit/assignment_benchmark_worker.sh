@@ -6,8 +6,23 @@ export PYTHONDONTWRITEBYTECODE=1
 task="${SGE_TASK_ID:-0}"
 [[ "$task" =~ ^[0-9]+$ ]] || task=0
 trap 's=$?; if [[ $s == 0 ]]; then touch "$RUN_DIR/${task}._SUCCESS"; else echo "$s" > "$RUN_DIR/${task}._FAILED"; fi' EXIT
-source "$HOME/my-conda/etc/profile.d/conda.sh"
-conda activate splitpipe
+# Environment: environment.conda_prefix and environment.conda_env of the
+# project config (CSM_CONFIG, else $PROJECT_DIR/config.yaml), as every other
+# production wrapper resolves it. No personal fallback.
+cfg_env="${CSM_CONFIG:-$PROJECT_DIR/config.yaml}"
+[[ -f "$cfg_env" ]] || { echo "ERROR: config file not found: $cfg_env (set CSM_CONFIG)" >&2; exit 2; }
+config_value() {
+  sed -n "s/^ *$1: *\"\{0,1\}\([^\"#]*\)\"\{0,1\}.*/\1/p" "$cfg_env" | head -1 | sed 's/ *$//; s:/*$::'
+}
+conda_prefix="$(config_value conda_prefix)"
+conda_env="$(config_value conda_env)"
+if [[ -z "$conda_prefix" || -z "$conda_env" ]]; then
+  echo "ERROR: environment.conda_prefix and environment.conda_env are required in $cfg_env" >&2; exit 2
+fi
+[[ -x "$conda_prefix/condabin/conda" ]] || {
+  echo "ERROR: configured conda executable is missing: $conda_prefix/condabin/conda (environment.conda_prefix in $cfg_env)" >&2; exit 2; }
+eval "$("$conda_prefix/condabin/conda" shell.bash hook)"
+conda activate "$conda_env"
 cd "$PROJECT_DIR"
 cfg="$CORE_DIR/recovered.yaml"
 libs=(C1 C2 T1 T2)

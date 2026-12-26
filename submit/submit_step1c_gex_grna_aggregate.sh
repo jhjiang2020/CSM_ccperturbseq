@@ -42,10 +42,42 @@ echo "  Date: $(date)"
 echo "  Job:  ${JOB_ID:-local}"
 echo "=========================================="
 
+# --- Optional pass-through flags (only when the caller gives them) ---
+# Accepted as arguments after the script name or as qsub -v variables:
+#   --legacy-step3           or CSM_LEGACY_STEP3=true
+#   --allow-missing-library  or CSM_ALLOW_MISSING_LIBRARY=true
+STEP_FLAGS=()
+add_step_flag() {
+    local flag="$1" present
+    for present in ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}; do
+        [[ "${present}" == "${flag}" ]] && return 0
+    done
+    STEP_FLAGS+=("${flag}")
+}
+for argument in "$@"; do
+    case "${argument}" in
+        --legacy-step3) add_step_flag "${argument}" ;;
+        --allow-missing-library) add_step_flag "${argument}" ;;
+        *) echo "ERROR: unsupported argument ${argument} (accepted: --legacy-step3 --allow-missing-library)" >&2; exit 2 ;;
+    esac
+done
+case "${CSM_LEGACY_STEP3:-false}" in
+    true) add_step_flag --legacy-step3 ;;
+    false) ;;
+    *) echo "ERROR: CSM_LEGACY_STEP3 must be true or false, got ${CSM_LEGACY_STEP3}" >&2; exit 2 ;;
+esac
+case "${CSM_ALLOW_MISSING_LIBRARY:-false}" in
+    true) add_step_flag --allow-missing-library ;;
+    false) ;;
+    *) echo "ERROR: CSM_ALLOW_MISSING_LIBRARY must be true or false, got ${CSM_ALLOW_MISSING_LIBRARY}" >&2; exit 2 ;;
+esac
+if [[ ${#STEP_FLAGS[@]} -gt 0 ]]; then echo "Pass-through flags: ${STEP_FLAGS[*]}"; fi
+
 python3 "${PROJECT_DIR}/scripts/validate_step1c_manifests.py" --config "${CONFIG}"
 python3 "${PROJECT_DIR}/scripts/04_assign_grna_to_cells.py" \
     --config "${CONFIG}" \
     --source-mode gex \
-    --ncpus "${NSLOTS:-4}"
+    --ncpus "${NSLOTS:-4}" \
+    ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}
 
 echo "Step 1c aggregate complete: $(date)"

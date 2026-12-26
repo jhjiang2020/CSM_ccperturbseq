@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 import pandas as pd
 import yaml
-from benchmark_grna_recovery import load
+try:
+    from scripts.benchmark_grna_recovery import load
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.benchmark_grna_recovery"):
+        raise
+    from benchmark_grna_recovery import load
 
 
 def run(library):
@@ -22,7 +27,7 @@ def run(library):
     current, stats = step4.stream_library_umi_dedup_sources(
         [("baseline", out / "baseline_matches.tsv.gz"), ("rescue", out / "auto_delta.tsv.gz")],
         library,
-        cfg["libraries"][index]["sample_name"],
+        cfg["libraries"][index].get("sample_name", ""),
         index,
         groups,
         ga.get("max_umi_edits", 1),

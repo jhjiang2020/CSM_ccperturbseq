@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 from qc_grna_spacer_lengths import StructureScanner
-from qc_grna_invalid_constructs import load_step4
+from qc_grna_invalid_constructs import umi_cluster_map
 
 
 def classify(spacer, design):
@@ -179,8 +179,7 @@ def run(a):
                     overlap[key][row['umi']] += 1
                 else:
                     conflicts[candidate[0]] += 1
-    step4 = load_step4()
-    cluster_map = step4._directional_umi_cluster_map
+    cluster_map = umi_cluster_map
     units=[]
     molecules=[]
     for key,umis in evidence.items():

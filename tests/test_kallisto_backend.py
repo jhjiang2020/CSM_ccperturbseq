@@ -1,19 +1,27 @@
-"""Molecule parity, native BUS integration, and fraction-safe DGE contracts."""
+"""Molecule counting, native BUS integration, gene names and the Step 1b combine.
 
-import ast
+The parse-flavour UMI collapse is checked against a frozen fixture of expected
+families (tests/fixtures/umi_kernel/parse_flavour_collapse.json). Publishing
+goes through the native run context; tests that write H5AD files use the real
+anndata package when it is installed and a pickle-backed stand-in otherwise.
+"""
+
+import contextlib
 import copy
 import csv
+import gzip
 import importlib.util
+import io
 import json
 import os
 import random
+import stat
 import struct
 import subprocess
 import tempfile
 import types
 import unittest
 from collections import Counter, defaultdict
-from itertools import combinations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,29 +29,44 @@ import numpy as np
 import pandas as pd
 from scipy import io as sio, sparse
 
+from scripts import barcode_layout
 from scripts import gex_alignment as contract
+from scripts import gex_counting
 from scripts import kallisto_umi as umi
 from scripts.combine_kallisto_gex import combine
-from scripts.run_kallisto_gex import count_native, publish_samples, seal, write_product, whole_molecule_totals
+from scripts.gex_runtime import run_counting as run_library, seal
+from scripts.run_kallisto_gex import count_native, run_counting, write_product, whole_molecule_totals
+
+try:
+    from tests.test_gex_run_context import (NativeCase, anndata_module, layout_config,
+                                            make_native_library, write_config,
+                                            write_preprocess_complete, write_reference)
+except ImportError:
+    from test_gex_run_context import (NativeCase, anndata_module, layout_config,
+                                      make_native_library, write_config,
+                                      write_preprocess_complete, write_reference)
 
 
 ROOT = Path(__file__).resolve().parents[1]
+UMI_FIXTURE = ROOT / "tests" / "fixtures" / "umi_kernel" / "parse_flavour_collapse.json"
+KALLISTO_GENES = [
+    ("A", "Alpha", "human", "human_chr1", "+", 0, 99, "protein_coding", {0: 99}),
+    ("B", "Beta", "human", "human_chr1", "+", 200, 299, "protein_coding", {200: 299}),
+]
 
 
-def installed_parse_kernel():
-    source = ROOT / "ParseBiosciences-Pipeline.1.6.4/splitpipe/molinfo.py"
-    if not source.is_file():
-        raise unittest.SkipTest("Locally obtained Parse 1.6.4 source is unavailable")
-    tree = ast.parse(source.read_text())
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "collapse_polyN")
-    namespace = {"defaultdict": defaultdict, "combinations": combinations,
-                 "cy_utils": types.SimpleNamespace(
-                     single_mut_seqs=umi.single_mutations,
-                     hamdist2=lambda a, b: sum(x != y for x, y in zip(a, b)))}
-    # Execute the vendor's unchanged function body, without loading its HPC-only
-    # compiled dependencies or changing any source in the Parse distribution.
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["collapse_polyN"]
+def frozen_cases():
+    return json.loads(UMI_FIXTURE.read_text())["cases"]
+
+
+def fixture_kernel(umis, counts):
+    """Stand-in for the vendor kernel: the frozen expected family sizes of known inputs."""
+    key = tuple(zip(umis, counts))
+    for case in frozen_cases():
+        ordered = sorted(case["input"], key=lambda item: -item[1])
+        if tuple(map(tuple, ordered)) == key:
+            return {u: n for u, n, _ in case["expected"]}
+    return {u: n for u, n, _ in umi.collapse_umis(dict(zip(umis, counts)))}
 
 
 def write_bus(path, records, bc_len=6, umi_len=4):
@@ -53,8 +76,8 @@ def write_bus(path, records, bc_len=6, umi_len=4):
             handle.write(umi.BUS_RECORD.pack(umi.dna_encode(barcode), umi.dna_encode(sequence), ec, count, 0, 0))
 
 
-def reference_fixture(root):
-    reference = root / "reference"
+def reference_fixture(root, name="reference"):
+    reference = root / name
     reference.mkdir()
     (reference / "index.idx").write_bytes(b"test index")
     (reference / "t2g.txt").write_text("tx1\tA\n" "tx2\tA\n" "tx3\tB\n")
@@ -72,12 +95,16 @@ def reference_fixture(root):
     return reference
 
 
-def native_fixture(root, options, min_reads=1, records=None, threads=1):
-    reference = reference_fixture(root)
+DEFAULT_RECORDS = [("AACCGG", "AAAA", 0, 5), ("AACCGG", "AAAT", 0, 2),
+                   ("AACCGG", "CCCC", 1, 3), ("AACCGG", "GGGG", 2, 2),
+                   ("TTCCGG", "AAAA", 0, 2)]
+
+
+def native_fixture(root, options, min_reads=1, records=None, threads=1, reference=None):
+    root.mkdir(parents=True, exist_ok=True)
+    reference = reference if reference is not None else reference_fixture(root)
     bus = root / "output.bus"
-    write_bus(bus, records if records is not None else [("AACCGG", "AAAA", 0, 5), ("AACCGG", "AAAT", 0, 2),
-                    ("AACCGG", "CCCC", 1, 3), ("AACCGG", "GGGG", 2, 2),
-                    ("TTCCGG", "AAAA", 0, 2)])
+    write_bus(bus, records if records is not None else DEFAULT_RECORDS)
     (root / "transcripts.txt").write_text("tx1\ntx2\ntx3\n")
     (root / "matrix.ec").write_text("0\t0\n1\t0,1\n2\t0,2\n")
     lookup = {"AACCGG": ("01_02_03", "1_2_3", "T", "AA_CC_GG"),
@@ -88,37 +115,6 @@ def native_fixture(root, options, min_reads=1, records=None, threads=1):
                           lookup, 6, 4, root / "reads.sqlite", root / "tscp_assignment.csv", options,
                           min_reads=min_reads, threads=threads)
     return result, reference
-
-
-class FakeSample:
-    def get_name(self):
-        return "Control"
-
-    def bc_df_for_sample(self, frame):
-        return frame[frame["bc1_wind"] == "01"]
-
-
-class FakeBarcodeInfo:
-    def get_bc_data(self, round_number):
-        return pd.DataFrame({"sequence": ["AA"], "well": ["A1"]})
-
-    def get_seq_to_windzp(self, round_number):
-        return {"AA": f"{round_number:02d}"}
-
-
-class FakeParse:
-    def get_par_val(self, key, **kwargs):
-        return {"mol_awuf_tscp_thresh": 1, "dge_species_purity_thresh": 0.9,
-                "dge_tscp_cut_umin": 1}[key]
-
-    def get_samples(self):
-        return [FakeSample()]
-
-    def get_bc_info(self):
-        return FakeBarcodeInfo()
-
-    def get_tscp_cutoff(self, counts, sample):
-        return True, {"cell_tscp_cutoff": 1, "cell_call": "parse_test_fixture"}
 
 
 class UmiParityTests(unittest.TestCase):
@@ -149,26 +145,32 @@ class UmiParityTests(unittest.TestCase):
         self.assertEqual(len(products), 3)
         self.assertEqual(sum(reads for _, _, reads, _ in products), 6)
 
+    def test_parse_flavour_equals_the_frozen_fixture(self):
+        cases = frozen_cases()
+        self.assertGreaterEqual(len(cases), 50)
+        sizes = {len(case["input"]) for case in cases}
+        self.assertTrue({1, 50, 51, 100} <= sizes)  # both neighbour branches (<= 50 and > 50)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                counts = dict((u, n) for u, n in case["input"])
+                result = umi.collapse_umis(counts, flavor="parse")
+                self.assertEqual([[u, n, list(m)] for u, n, m in result], case["expected"])
+                self.assertEqual(sum(n for _, n, _ in result), sum(counts.values()))
+
     def test_strict_abundance_ties_and_nontransitive_chains(self):
-        kernel = installed_parse_kernel()
-        for counts in ({"AAAA": 5, "AAAT": 2, "AATT": 1},
-                       {"AAAA": 2, "AAAT": 2}, {"AAAA": 4, "AAAT": 3, "AATA": 3}):
-            result = umi.collapse_umis(counts, kernel=kernel)
-            ordered = sorted(counts, key=lambda x: -counts[x])
-            self.assertEqual({u: n for u, n, _ in result}, kernel(ordered, [counts[u] for u in ordered]))
-            self.assertEqual(sum(n for _, n, _ in result), sum(counts.values()))
+        expected = {case["name"]: case["expected"] for case in frozen_cases()}
+        self.assertEqual(len(expected["chain_one_hop"]), 2)         # C survives one hop from A
+        self.assertEqual(len(expected["equal_counts_never_merge"]), 2)
+        self.assertEqual(len(expected["singletons_never_merge"]), 2)
+        self.assertEqual(len(expected["strict_less_merges"]), 1)
         self.assertEqual(len(umi.collapse_umis({"AAAA": 2, "AAAT": 2})), 2)
         self.assertEqual(len(umi.collapse_umis({"AAAA": 5, "AAAT": 2, "AATT": 1})), 2)
 
-    def test_randomized_parity_in_both_parse_neighbor_branches(self):
-        rng = random.Random(2701)
-        kernel = installed_parse_kernel()
-        for size in (1, 7, 50, 51, 100):
-            for _ in range(8):
-                counts = {}
-                while len(counts) < size:
-                    counts["".join(rng.choices("ACGT", k=6))] = rng.randint(1, 20)
-                umi.collapse_umis(counts, kernel=kernel)
+    def test_kernel_cross_check_is_enforced(self):
+        counts = {"AAAA": 5, "AAAT": 2}
+        umi.collapse_umis(counts, kernel=fixture_kernel)
+        with self.assertRaisesRegex(RuntimeError, "disagree"):
+            umi.collapse_umis(counts, kernel=lambda umis, values: {"AAAA": 5, "AAAT": 2})
 
     def test_gene_assignment_precedes_collapse_and_umi_collisions_survive(self):
         classes = {0: (0,), 1: (1,), 2: (0, 1)}
@@ -236,7 +238,7 @@ class NativeBusTests(unittest.TestCase):
                     result = count_native(root / "output.bus", root / "transcripts.txt", root / "matrix.ec", reference,
                         genes, lookup, 6, 4, root / (prefix + ".sqlite"), root / (prefix + ".csv"),
                         self.options(gene_assignment="fractional", umi_correction=flavor), threads=threads,
-                        kernel=installed_parse_kernel(), diagnostics=diagnostics)
+                        diagnostics=diagnostics)
                     self.assertEqual(diagnostics["workers"], threads)
                     results.append(result)
                     assignments.append((root / (prefix + ".csv")).read_bytes())
@@ -346,103 +348,243 @@ class NativeBusTests(unittest.TestCase):
             self.assertIn("AACCGGAAAA", (root / "tags").read_text())
 
 
-@unittest.skipUnless(importlib.util.find_spec("anndata"), "AnnData is required for DGE integration tests")
-class DgeContractTests(unittest.TestCase):
-    options = NativeBusTests.options
-    def test_parse_string_inference_uses_legacy_h5ad_encoding(self):
-        import anndata as ad
-        with tempfile.TemporaryDirectory() as tmp, pd.option_context("future.infer_string", True):
-            obs = pd.DataFrame({"sample": pd.array(["Control", None], dtype="string")},
+class GeneNameTests(unittest.TestCase):
+    """Decision D7 (DESIGN.md section 7.6) and the symbol_genome spelling of section 14.7."""
+
+    def features(self, rows):
+        return pd.DataFrame(rows, columns=["gene_id", "gene_name", "genome"])
+
+    def test_unique_names_follow_make_index_unique(self):
+        names = ["A", "B", "A", "A-1", "A", "C", "B"]
+        self.assertEqual(gex_counting.unique_gene_names(names), ["A", "B", "A-2", "A-1", "A-3", "C", "B-1"])
+        if importlib.util.find_spec("anndata"):
+            from anndata.utils import make_index_unique
+            for case in (names, ["X"] * 5 + ["X-1", "X-3"], ["Y", "Y-1", "Y", "Y-1", "Y"]):
+                self.assertEqual(gex_counting.unique_gene_names(case),
+                                 list(make_index_unique(pd.Index(case, dtype=object))))
+
+    def test_symbol_style_strips_suffix_quotes_and_empty_names(self):
+        features = self.features([["E1", '"TSPAN6"', "hg38"], ["E2", "", "hg38"],
+                                  ["E3", "TSPAN6", "hg38"], ["E4", "MT-ND1", "hg38"]])
+        self.assertEqual(gex_counting.gene_var_names(features), ["TSPAN6", "E2", "TSPAN6-1", "MT-ND1"])
+        self.assertEqual(gex_counting.gene_var_names(features, "symbol_genome"),
+                         ["TSPAN6_hg38", "E2_hg38", "TSPAN6_hg38-1", "MT-ND1_hg38"])
+        with self.assertRaisesRegex(ValueError, "gex_output.gene_names"):
+            gex_counting.gene_var_names(features, "suffix")
+
+    def test_symbol_needs_unique_symbols_across_genomes(self):
+        features = self.features([["H1", "ACTB", "hg38"], ["M1", "ACTB", "mm10"], ["M2", "Gapdh", "mm10"]])
+        with self.assertRaisesRegex(ValueError, "symbol_genome"):
+            gex_counting.gene_var_names(features)
+        self.assertEqual(gex_counting.gene_var_names(features, "symbol_genome"),
+                         ["ACTB_hg38", "ACTB_mm10", "Gapdh_mm10"])
+        distinct = self.features([["H1", "ACTB", "hg38"], ["M1", "Actb", "mm10"]])
+        self.assertEqual(gex_counting.gene_var_names(distinct), ["ACTB", "Actb"])
+
+
+class StringFrameTests(unittest.TestCase):
+    def test_string_columns_become_object_and_categoricals_stay(self):
+        with pd.option_context("future.infer_string", True):
+            obs = pd.DataFrame({"sample": pd.array(["ctrl", "drug"], dtype="string"),
+                                "missing": pd.array(["x", None], dtype="string"),
+                                "kind": pd.Categorical(["a", "b"]), "count": [1, 2]},
                                index=pd.Index(["01_02_03", "01_02_04"], name="bc_wells"))
-            features = pd.DataFrame({"feature_id": ["A"], "gene_id": ["A"],
-                                     "gene_name": ["Alpha"], "genome": ["human"]})
-            with ad.settings.override(allow_write_nullable_strings=False):
-                write_product(Path(tmp), sparse.csr_matrix([[1], [2]]), features, obs, {})
-            result = ad.read_h5ad(Path(tmp) / "anndata.h5ad")
-            self.assertEqual(result.obs_names.tolist(), ["01_02_03", "01_02_04"])
-            self.assertTrue(pd.isna(result.obs.iloc[1]["sample"]))
+            var = pd.DataFrame({"gene_id": pd.array(["E1"], dtype="string")},
+                               index=pd.Index(pd.array(["A"], dtype="string"), name="gene"))
+            adata = types.SimpleNamespace(obs=obs, var=var)
+            gex_counting.legacy_string_frames(adata)
+        self.assertEqual(adata.obs["sample"].dtype, object)
+        self.assertEqual(adata.obs.index.dtype, object)
+        self.assertEqual(adata.var.index.dtype, object)
+        self.assertEqual(adata.var["gene_id"].dtype, object)
+        self.assertIsInstance(adata.obs["missing"].dtype, pd.CategoricalDtype)
+        self.assertTrue(pd.isna(adata.obs["missing"].iloc[1]))
+        self.assertIsInstance(adata.obs["kind"].dtype, pd.CategoricalDtype)
+        self.assertEqual(adata.obs["count"].dtype, np.int64)
+
+
+FAKE_KALLISTO = """#!/bin/sh
+if [ "$1" = "version" ]; then echo "kallisto, version 0.52.0"; exit 0; fi
+out=""
+while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; fi; shift; done
+mkdir -p "$out"
+cp "{source}/output.bus" "{source}/transcripts.txt" "{source}/matrix.ec" "$out/"
+echo '{{"n_processed": 14}}' > "$out/run_info.json"
+"""
+
+
+class DgeContractTests(NativeCase):
+    """Native kallisto route: run context, products, seal, Step 1b."""
+
+    options = NativeBusTests.options
+
+    def setUp(self):
+        super().setUp()
+        write_reference(self.root / "reference", KALLISTO_GENES)
+        self.kallisto_reference = reference_fixture(self.root, "kallisto_reference")
+
+    def config(self, **alignment):
+        options = dict(self.options(gene_assignment="fractional"), reference_dir=str(self.kallisto_reference))
+        options.pop("cell_umi_threshold")
+        options.update(alignment)
+        return layout_config(self.root, samples={"Control": "A1:H12"}, libraries=("C1", "C2"),
+                             cell_calling={"cell_umi_threshold": 1},
+                             gex_alignment={"backend": "kallisto", "kallisto": options})
+
+    def context(self, config):
+        from scripts.gex_run_context import build_run_context
+        path = self.build(config)
+        return path, build_run_context(config, path, "C1")
+
+    def publish(self, context, options, result):
+        with anndata_module(), contextlib.redirect_stdout(io.StringIO()):
+            gex_counting.publish_samples(context, Path(context.out_dir), result, options, {"backend": "kallisto"})
 
     def test_h5ad_and_mtx_preserve_fractional_counts(self):
-        import anndata as ad
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            options = self.options(gene_assignment="fractional")
-            result, _ = native_fixture(root, options)
-            publish_samples(FakeParse(), root / "gex_C1", result, options, {"backend": "kallisto"})
-            path = root / "gex_C1/Control/DGE_filtered"
-            np.testing.assert_allclose(sio.mmread(path / "count_matrix.mtx").toarray(), [[3.5, 0.5]])
-            adata = ad.read_h5ad(path / "anndata.h5ad")
-            self.assertEqual(adata.var_names.tolist(), ["Alpha_human", "Beta_human"])
-            np.testing.assert_allclose(adata.layers["counts"].toarray(), [[3.5, 0.5]])
-            self.assertEqual(adata.obs.loc["01_02_03", "matrix_count"], 4)
-            transcript = ad.read_h5ad(root / "gex_C1/Control/DGE_transcript_filtered/anndata.h5ad")
-            self.assertEqual(transcript.var_names.tolist(), ["tx1", "tx2", "tx3"])
+        config = self.config()
+        path, context = self.context(config)
+        options = contract.backend_options(config)
+        result, _ = native_fixture(self.root / "work", options, reference=self.kallisto_reference)
+        self.publish(context, options, result)
+        directory = Path(context.out_dir) / "Control/DGE_filtered"
+        np.testing.assert_allclose(sio.mmread(directory / "count_matrix.mtx").toarray(), [[3.5, 0.5]])
+        with anndata_module() as ad:
+            adata = ad.read_h5ad(directory / "anndata.h5ad")
+            transcript = ad.read_h5ad(Path(context.out_dir) / "Control/DGE_transcript_filtered/anndata.h5ad")
+        self.assertEqual(list(adata.var_names), ["Alpha", "Beta"])
+        self.assertEqual(adata.var["gene_id"].tolist(), ["A", "B"])
+        self.assertEqual(adata.var["gene_name"].tolist(), ["Alpha", "Beta"])
+        self.assertEqual(adata.var["genome"].tolist(), ["human", "human"])
+        np.testing.assert_allclose(adata.layers["counts"].toarray(), [[3.5, 0.5]])
+        self.assertEqual(adata.obs.loc["01_02_03", "matrix_count"], 4)
+        self.assertEqual(adata.obs.loc["01_02_03", "sublibrary"], "C1")
+        self.assertEqual(list(transcript.var_names), ["tx1", "tx2", "tx3"])
 
     def test_transcript_primary_product_and_gene_based_cell_calls(self):
-        import anndata as ad
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            options = self.options(output_level="transcript")
-            result, _ = native_fixture(root, options)
-            publish_samples(FakeParse(), root / "gex_C1", result, options, {"backend": "kallisto"})
-            directory = root / "gex_C1/Control/DGE_filtered"
+        config = self.config(output_level="transcript")
+        path, context = self.context(config)
+        options = contract.backend_options(config)
+        result, _ = native_fixture(self.root / "work", options, reference=self.kallisto_reference)
+        self.publish(context, options, result)
+        directory = Path(context.out_dir) / "Control/DGE_filtered"
+        with anndata_module() as ad:
             adata = ad.read_h5ad(directory / "anndata.h5ad")
-            self.assertEqual(adata.var_names.tolist(), ["tx1", "tx2", "tx3"])
-            self.assertEqual(adata.obs_names.tolist(), ["01_02_03"])
-            self.assertTrue((directory / "all_transcripts.csv").is_file())
-            self.assertFalse((directory / "all_genes.csv").exists())
+        self.assertEqual(list(adata.var_names), ["tx1", "tx2", "tx3"])
+        self.assertEqual(list(adata.obs_names), ["01_02_03"])
+        self.assertTrue((directory / "all_transcripts.csv").is_file())
+        self.assertFalse((directory / "all_genes.csv").exists())
 
-    def test_combination_suffixes_fractional_counts_and_stale_outputs(self):
-        import anndata as ad
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fixture = root / "fixture"
-            fixture.mkdir()
-            options = self.options(gene_assignment="fractional")
-            result, reference = native_fixture(fixture, options)
-            config = {"paths": {"output_dir": str(root / "output")},
-                      "gex_alignment": {"backend": "kallisto", "kallisto": dict(options, reference_dir=str(reference))},
-                      "libraries": [{"sublibrary_name": name, "sample_name": "Control"} for name in ("C1", "C2")]}
-            config_path = root / "config.yaml"
-            for name in ("C1", "C2"):
-                library = root / "output" / f"gex_{name}"
-                publish_samples(FakeParse(), library, result, options, {"backend": "kallisto"})
-                process = library / "process"
-                (process / "barcode_data.csv").write_text("fixture\n")
-                (process / "run_proc_def.json").write_text("{}\n")
-                (process / "tscp_assignment.csv").write_text("fixture\n")
-                (process / "kallisto").mkdir()
-                (process / "kallisto/input.json").write_text("{}\n")
-                contract.atomic_json(process / "kallisto.pending.json", {
-                    "schema_version": 1, "library": name, "backend": "kallisto",
-                    "settings_sha256": contract.settings_identity(config),
-                    "reference_sha256": contract.sha256_file(reference / "reference.json"),
-                    "barcode_data_sha256": contract.sha256_file(process / "barcode_data.csv"),
-                    "provenance": {"backend": "kallisto"},
-                })
-                seal(config, config_path, name)
-            destination = combine(config, config_path)
-            contract.validate_combined(config, config_path)
+    def test_native_kallisto_route_seals_and_combines(self):
+        config = self.config()
+        source = self.root / "bus_source"
+        source.mkdir()
+        write_bus(source / "output.bus", DEFAULT_RECORDS)
+        (source / "transcripts.txt").write_text("tx1\ntx2\ntx3\n")
+        (source / "matrix.ec").write_text("0\t0\n1\t0,1\n2\t0,2\n")
+        executable = self.root / "kallisto"
+        executable.write_text(FAKE_KALLISTO.format(source=source))
+        executable.chmod(executable.stat().st_mode | stat.S_IEXEC)
+        config["gex_alignment"]["kallisto"]["executable"] = str(executable)
+        path = self.build(config)
+        for library in ("C1", "C2"):
+            process = self.root / "output" / f"gex_{library}" / "process"
+            with gzip.open(process / "barcode_head.fastq.gz", "wt") as handle:
+                for index in range(14):
+                    barcode, bci, primer = (("AA_CC_GG", "1_2_3", "T") if index % 2
+                                            else ("TT_CC_GG", "97_2_3", "R"))
+                    handle.write(f"@01_02_03__{primer}__{bci}__{barcode}__AAAA__tok__OH_@r{index}\n"
+                                 "ACGTACGTAC\n+\nIIIIIIIIII\n")
+            # Preprocessing writes its completion after the head FASTQ (check B5).
+            write_preprocess_complete(process, library, barcode_layout.layout_from_run_definition(process),
+                                      barcode_layout.read_run_definition(process)["settings_identity"])
+            with anndata_module(), contextlib.redirect_stdout(io.StringIO()):
+                run_library(config, path, library, 1, run_counting)
+        payload = contract.validate_completion(config, path, "C1")
+        self.assertEqual(payload["provenance"]["backend"], "kallisto")
+        self.assertIn("process/kallisto/input.json", payload["artifacts"])
+        stats = pd.read_csv(self.root / "output/gex_C1/process/pre_align_stats.csv", index_col="statistic")["value"]
+        self.assertEqual(int(stats["reads_pseudoalign_input"]), 14)
+        with anndata_module() as ad:
+            destination = combine(config, path)
+            contract.validate_combined(config, path)
             adata = ad.read_h5ad(destination / "Control/DGE_filtered/anndata.h5ad")
-            self.assertEqual(adata.obs_names.tolist(), ["01_02_03__s1", "01_02_03__s2"])
-            np.testing.assert_allclose(adata.X.toarray(), [[3.5, 0.5], [3.5, 0.5]])
-            spec = importlib.util.spec_from_file_location("step5", ROOT / "scripts/05_build_anndata.py")
-            step5 = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(step5)
-            with patch.object(step5, "sc", ad):
-                joined = step5.load_sample_gex(str(root / "output"), "Control", [
-                    (0, config["libraries"][0]), (2, config["libraries"][1])])
-            self.assertEqual(joined.obs_names.tolist(), ["0_01_02_03", "2_01_02_03"])
-            guide_counts = sparse.csr_matrix([[2], [4]])
-            step5._attach_guide_matrix(joined, guide_counts, joined.obs_names.tolist(), ["guide1"], "final", 1)
-            np.testing.assert_array_equal(joined.obsm["gRNA_counts"].toarray(), [[2], [4]])
-            config["paths"]["genome_dir"] = "a_different_parse_reference"
-            with self.assertRaisesRegex(ValueError, "Parse genome configuration differs"):
-                contract.validate_combined(config, config_path)
-            del config["paths"]["genome_dir"]
-            (destination / "Control/DGE_filtered/count_matrix.mtx").write_text("changed")
-            with self.assertRaisesRegex(ValueError, "Changed combined"):
-                contract.validate_combined(config, config_path)
+        self.assertEqual(list(adata.obs_names), ["01_02_03__s1", "01_02_03__s2"])
+        self.assertEqual(adata.obs["sublibrary"].tolist(), ["C1", "C2"])
+        np.testing.assert_allclose(adata.X.toarray(), [[3.5, 0.5], [3.5, 0.5]])
+        self.assertEqual(list(adata.var_names), ["Alpha", "Beta"])
+        marker = json.loads((destination / "kallisto.complete.json").read_text())
+        self.assertEqual(marker["sublibraries"], [[0, "C1"], [1, "C2"]])
+        changed = copy.deepcopy(config)
+        changed["gex_output"] = {"gene_names": "symbol_genome"}
+        with anndata_module() as ad:
+            destination = combine(changed, path)
+            self.assertEqual(list(ad.read_h5ad(destination / "Control/DGE_filtered/anndata.h5ad").var_names),
+                             ["Alpha_human", "Beta_human"])
+        changed["paths"]["genome_dir"] = str(self.root / "elsewhere")
+        write_reference(self.root / "elsewhere", KALLISTO_GENES)
+        with self.assertRaisesRegex(ValueError, "genome configuration differs"):
+            contract.validate_combined(changed, path)
+        (destination / "Control/DGE_filtered/count_matrix.mtx").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "Changed combined"):
+            contract.validate_combined(copy.deepcopy(dict(config, gex_output={"gene_names": "symbol_genome"})), path)
+
+    @unittest.skipUnless(importlib.util.find_spec("anndata"), "anndata is required for the H5AD round trip")
+    def test_write_product_round_trip_with_every_new_column(self):
+        import anndata as ad
+        with pd.option_context("future.infer_string", True):
+            obs = pd.DataFrame({
+                "tscp_count": [12, 30], "bc1_wind": [1, 7], "bc2_wind": [2, 2], "bc3_wind": [3, 96],
+                "bc1_well": ["A1", "A7"], "bc2_well": ["A2", "A2"], "bc3_well": ["A3", "H12"],
+                "bc1_set": ["csm-B-R1-rank2"] * 2, "sublibrary": ["C1", "C1"], "sample": ["ctrl", None],
+                "species": ["human", "human"]}, index=pd.Index(["01_02_03", "07_02_96"], name="bc_wells"))
+            features = pd.DataFrame({"gene_id": ["E1", "E2"], "gene_name": ["X", "X"], "genome": ["hg38"] * 2,
+                                     "feature_type": ["gene"] * 2, "feature_id": ["E1", "E2"]})
+            with ad.settings.override(allow_write_nullable_strings=False):
+                write_product(self.root / "product", sparse.csr_matrix([[1, 0], [2, 3]]), features, obs, {"k": 1})
+        adata = ad.read_h5ad(self.root / "product/anndata.h5ad")
+        self.assertEqual(list(adata.var_names), ["X", "X-1"])
+        self.assertEqual(adata.var["gene_id"].tolist(), ["E1", "E2"])
+        self.assertEqual(adata.obs["bc1_wind"].tolist(), [1, 7])
+        self.assertEqual(adata.obs["bc1_set"].tolist(), ["csm-B-R1-rank2"] * 2)
+        self.assertTrue(pd.isna(adata.obs["sample"].iloc[1]))
+        metadata = gex_counting.read_cell_metadata(self.root / "product/cell_metadata.csv")
+        self.assertEqual(metadata["bc3_wind"].dtype, np.int64)
+        self.assertEqual(metadata["bc3_well"].tolist(), ["A3", "H12"])
+
+    @unittest.skipUnless(importlib.util.find_spec("anndata"), "anndata is required to load Step 5")
+    def test_step5_reads_the_combined_product(self):
+        import anndata as ad
+        config = self.config()
+        path, context = self.context(config)
+        options = contract.backend_options(config)
+        result, _ = native_fixture(self.root / "work", options, reference=self.kallisto_reference)
+        self.publish(context, options, result)
+        spec = importlib.util.spec_from_file_location("step5", ROOT / "scripts/05_build_anndata.py")
+        step5 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(step5)
+        destination = self.root / "output/gex_combined/Control/DGE_filtered"
+        source = Path(context.out_dir) / "Control/DGE_filtered"
+        destination.mkdir(parents=True)
+        adata = ad.read_h5ad(source / "anndata.h5ad")
+        adata.obs_names = pd.Index(np.asarray([f"{name}__s1" for name in adata.obs_names], dtype=object),
+                                   dtype=object)
+        # Read back under pandas 3, the obs text columns (bc1_well, ...) are
+        # pandas string arrays, which anndata 0.12 (env splitpipe) refuses to
+        # write. Write as Step 5 does: object strings through
+        # guide_anndata.plain_strings and no string-to-categorical conversion.
+        step5.guide_anndata.plain_strings(adata)
+        adata.write_h5ad(destination / "anndata.h5ad", convert_strings_to_categoricals=False)
+        metadata = pd.read_csv(source / "cell_metadata.csv", dtype=str, keep_default_na=False)
+        metadata["bc_wells"] = metadata["bc_wells"] + "__s1"
+        metadata.to_csv(destination / "cell_metadata.csv", index=False)
+        layouts = {"C1": barcode_layout.layout_from_run_definition(Path(context.out_dir) / "process")}
+        with contextlib.redirect_stdout(io.StringIO()):
+            joined = step5.load_sample_gex(str(self.root / "output"), "Control", [(0, config["libraries"][0])],
+                                           anndata_module=ad, layouts=layouts)
+        self.assertEqual(joined.obs_names.tolist(), ["0_01_02_03"])
+        self.assertEqual(joined.obs["sublib_index"].tolist(), [0])
+        self.assertEqual(joined.obs["sublibrary"].tolist(), ["C1"])
+        self.assertNotIn("counts", joined.layers)
 
 
 class ReferenceBuilderTests(unittest.TestCase):
@@ -560,7 +702,9 @@ class ConfigurationTests(unittest.TestCase):
                 contract.load_reference(reference)
 
 
-class StarUmiPolicyTests(unittest.TestCase):
+class LegacyStarPolicyTests(unittest.TestCase):
+    """The v2 validators, frozen as legacy_* and selected for Parse-made directories."""
+
     def test_policy_changes_require_fresh_star_output_and_recombination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -572,18 +716,19 @@ class StarUmiPolicyTests(unittest.TestCase):
             for name in ("aw_uf_count_matrix.mtx", "tscp_assignment.csv.gz", "barcode_data.csv", "run_proc_def.json"):
                 (process / name).write_text("fixture")
             with self.assertRaisesRegex(ValueError, "another UMI correction policy"):
-                contract.check_output_backend(contract.backend_options(config), process)
-            contract.write_star_policy(config, process.parent)
-            contract.check_output_backend(contract.backend_options(config), process)
-            contract.validate_star_policies(config, config_path)
+                contract.legacy_check_output_backend(contract.backend_options(config), process)
+            contract.legacy_write_star_policy(config, process.parent)
+            contract.legacy_check_output_backend(contract.backend_options(config), process)
+            contract.legacy_validate_star_policies(config, config_path)
             # Existing Step 1b may update sample names without changing molecules.
             (process / "run_proc_def.json").write_text("renamed sample metadata")
-            contract.validate_star_policies(config, config_path)
+            contract.legacy_validate_star_policies(config, config_path)
             destination = root / "gex_combined/Control/DGE_filtered"
             destination.mkdir(parents=True)
             for name in ("anndata.h5ad", "count_matrix.mtx", "cell_metadata.csv"):
                 (destination / name).write_text("combined fixture")
-            contract.write_star_combined_policy(config, config_path)
+            contract.legacy_write_star_combined_policy(config, config_path)
+            # The public entry point selects the legacy rules for a Parse-made directory.
             contract.validate_star_combined_policy(config, config_path)
             config["gex_alignment"]["umi_correction"] = "none"
             with self.assertRaisesRegex(ValueError, "policy changed"):
@@ -591,18 +736,35 @@ class StarUmiPolicyTests(unittest.TestCase):
             config["gex_alignment"]["umi_correction"] = "directional"
             (process / "aw_uf_count_matrix.mtx").write_text("changed")
             with self.assertRaisesRegex(ValueError, "molecule output changed"):
-                contract.validate_star_policies(config, config_path)
-            contract.write_star_policy(config, process.parent)
+                contract.legacy_validate_star_policies(config, config_path)
+            contract.legacy_write_star_policy(config, process.parent)
             with self.assertRaisesRegex(ValueError, "inputs changed since Step 1b"):
                 contract.validate_star_combined_policy(config, config_path)
 
     def test_legacy_parse_output_remains_usable_but_custom_policy_requires_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
+            process = Path(tmp) / "gex_C1/process"
+            process.mkdir(parents=True)
+            (process / "run_proc_def.json").write_text("{}")
             config = {"paths": {"output_dir": tmp}, "libraries": [{"sublibrary_name": "C1"}]}
             contract.validate_star_combined_policy(config, Path(tmp) / "config.yaml")
             config["gex_alignment"] = {"backend": "star", "umi_correction": "none"}
             with self.assertRaisesRegex(ValueError, "Missing UMI correction provenance"):
                 contract.validate_star_combined_policy(config, Path(tmp) / "config.yaml")
+            (process / "run_proc_def.json").unlink()
+            with self.assertRaisesRegex(ValueError, "neither"):
+                contract.validate_star_combined_policy(config, Path(tmp) / "config.yaml")
+
+    def test_legacy_settings_identity_and_guide_only_restart(self):
+        config = {"libraries": [{"sublibrary_name": "L1"}], "gex_alignment": {"backend": "star"},
+                  "gex_decontamination": {"enabled": False, "step1c": {"enabled": False},
+                                          "combine_with_grna_arm": {"enabled": False}}}
+        saved = contract.settings_identity(config)
+        self.assertEqual(saved, contract.legacy_settings_identity(config))
+        config["gex_decontamination"]["step1c"]["enabled"] = True
+        self.assertTrue(contract.guide_restart_compatible(saved, config))
+        config["gex_decontamination"]["enabled"] = True
+        self.assertFalse(contract.guide_restart_compatible(saved, config))
 
 
 @unittest.skipUnless(os.environ.get("CSM_TEST_BUSTOOLS"), "Set CSM_TEST_BUSTOOLS for directional graph parity")
@@ -662,7 +824,7 @@ class RealKallistoTests(unittest.TestCase):
                                  columns=["gene_id", "gene_name", "genome"])
             result = count_native(bus / "output.bus", bus / "transcripts.txt", bus / "matrix.ec", reference,
                                   genes, lookup, bc_len, umi_len, root / "reads.db", root / "molecules.csv",
-                                  NativeBusTests().options(), kernel=installed_parse_kernel())
+                                  NativeBusTests().options())
             np.testing.assert_array_equal(result[0].toarray(), [[1, 0]])
             self.assertEqual(result[-1]["pseudoaligned_reads"], 5)
 

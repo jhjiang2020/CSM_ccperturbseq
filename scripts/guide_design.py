@@ -388,6 +388,44 @@ def linked_pair_status(first, second):
     return {'status': 'recombination_compatible' if eligible else 'unresolved', 'pair_candidates': []}
 
 
+def allocate_cell(rows, min_umi_threshold=5, infer_missing_partner=True):
+    """Allocate one barcode's observed groups to records; each group at most once.
+
+    `rows` are the ledger rows of one barcode (dicts with `position`,
+    `umi_count`, `pair_candidates` and `structure_status`), in ledger order.
+    Returns `[(pair_id, detection, indices)]` in record order: `complete`
+    pairs (from groups compatible with exactly one complete pair of the
+    barcode), then `inferred` pairs when `infer_missing_partner` is on, then
+    one record per remaining group with at least `min_umi_threshold` UMIs
+    (`discordant`, `ambiguous` or `guide_only`, with an empty pair id).
+    `assign_cells` builds its table from this allocation, and guide
+    detection (`scripts/guide_calls.py`) marks exactly these groups detected.
+    """
+    candidate_sets = [set(json.loads(row.get('pair_candidates', '[]'))) if row.get('structure_status') == 'concordant' else set() for row in rows]
+    all_pairs = set().union(*candidate_sets)
+    complete = {pair_id for pair_id in all_pairs if {int(row['position']) for row, candidates in zip(rows, candidate_sets) if pair_id in candidates} == {1, 2}}
+    allocated = set()
+    allocations = []
+    for pair_id in sorted(complete):
+        indices = [index for index, candidates in enumerate(candidate_sets) if pair_id in candidates and len(candidates & complete) == 1]
+        observed = [rows[index] for index in indices]
+        if {int(row['position']) for row in observed} == {1, 2} and sum(row['umi_count'] for row in observed) >= min_umi_threshold:
+            allocations.append((pair_id, 'complete', indices))
+            allocated.update(indices)
+    if infer_missing_partner:
+        for pair_id in sorted(all_pairs):
+            indices = [index for index, candidates in enumerate(candidate_sets) if index not in allocated and candidates == {pair_id} and int(rows[index]['position']) in (1, 2)]
+            observed = [rows[index] for index in indices]
+            if observed and sum(row['umi_count'] for row in observed) >= min_umi_threshold:
+                allocations.append((pair_id, 'inferred', indices))
+                allocated.update(indices)
+    for index, row in enumerate(rows):
+        if index not in allocated and row['umi_count'] >= min_umi_threshold:
+            detection = 'discordant' if row.get('structure_status') != 'concordant' else 'ambiguous' if len(json.loads(row.get('pair_candidates', '[]'))) > 1 else 'guide_only'
+            allocations.append(('', detection, [index]))
+    return allocations
+
+
 def assign_cells(frame, reference, min_umi_threshold=5, infer_missing_partner=True):
     """Assign compatible pairs while allocating each observed unit at most once."""
     import pandas as pd
@@ -435,28 +473,8 @@ def assign_cells(frame, reference, min_umi_threshold=5, infer_missing_partner=Tr
 
     for cell, group in frame.groupby('bc_wells', sort=True):
         rows = group.to_dict('records')
-        candidate_sets = [set(json.loads(row.get('pair_candidates', '[]'))) if row.get('structure_status') == 'concordant' else set() for row in rows]
-        all_pairs = set().union(*candidate_sets)
-        complete = {pair_id for pair_id in all_pairs if {int(row['position']) for row, candidates in zip(rows, candidate_sets) if pair_id in candidates} == {1, 2}}
-        allocated = set()
-        cell_records = []
-        for pair_id in sorted(complete):
-            indices = [index for index, candidates in enumerate(candidate_sets) if pair_id in candidates and len(candidates & complete) == 1]
-            observed = [rows[index] for index in indices]
-            if {int(row['position']) for row in observed} == {1, 2} and sum(row['umi_count'] for row in observed) >= min_umi_threshold:
-                cell_records.append(record(cell, observed, pair_id, 'complete'))
-                allocated.update(indices)
-        if infer_missing_partner:
-            for pair_id in sorted(all_pairs):
-                indices = [index for index, candidates in enumerate(candidate_sets) if index not in allocated and candidates == {pair_id} and int(rows[index]['position']) in (1, 2)]
-                observed = [rows[index] for index in indices]
-                if observed and sum(row['umi_count'] for row in observed) >= min_umi_threshold:
-                    cell_records.append(record(cell, observed, pair_id, 'inferred'))
-                    allocated.update(indices)
-        remaining = [row for index, row in enumerate(rows) if index not in allocated and row['umi_count'] >= min_umi_threshold]
-        for row in remaining:
-            detection = 'discordant' if row.get('structure_status') != 'concordant' else 'ambiguous' if len(json.loads(row.get('pair_candidates', '[]'))) > 1 else 'guide_only'
-            cell_records.append(record(cell, [row], detection=detection))
+        cell_records = [record(cell, [rows[index] for index in indices], pair_id, detection)
+                        for pair_id, detection, indices in allocate_cell(rows, min_umi_threshold, infer_missing_partner)]
         resolved = sum(bool(row['pair_id']) for row in cell_records)
         uncertain = any(not row['pair_id'] for row in cell_records)
         for row in cell_records:

@@ -120,6 +120,103 @@ splitpipe:
   # score restrictions that can cause failures on some sublibraries.
   bypass_kit_score: true
 
+# --- Native pipeline (v3): cell bound, layout checks, barcode layout ---
+# Steps 1a/1b and 2 run without Parse split-pipe. Cell calling needs a rank
+# bound per sublibrary and a kit no longer supplies one (docs/MIGRATING_TO_V3.md),
+# so every entry under libraries declares loaded_cells: the cells physically
+# loaded into its sample wells at the bench (the planner's
+# loadedCellsPerSublibrary). cell_calling keys and their defaults:
+# cell_calling:
+#   input_min_tscp: 1
+#   loaded_cells_per_sublibrary: null   # one number (or {sublibrary: number}); libraries[].loaded_cells wins
+#   expected_cells_per_sublibrary: null # alternative bound source: max cells = 3 x expected
+#   max_cells_per_sublibrary: null      # alternative bound source; 30000 reproduces the Parse-era call
+#   scale_by_sample_wells: true
+#   cell_umi_threshold: null            # fixed transcript threshold instead of the knee
+#
+# Layout auto-detection before decoding and the post-run checks
+# (docs/AUTO_DETECTION.md); every key with its default (uncomment a key to change it):
+# >>> auto-detect-defaults
+# auto_detect:
+#   enabled: true
+#   on_mismatch: error
+#   allow_small_input: false
+#   on_missing_cell_bound: error
+#   on_cell_bound: error
+#   sample_head_records: 100000
+#   sample_window_first_record: 3000000
+#   sample_window_records: 300000
+#   other_pair_records: 20000
+#   min_lane_correlation: 0.8
+#   lane_noise_factor: 2.0
+#   lane_min_dispersion: 3.0
+#   min_expected_exact_per_barcode: 50
+#   occupancy_top_fraction: 0.05
+#   occupied_fraction: 0.1
+#   empty_fraction: 0.01
+#   min_linker_score: 0.2
+#   min_linker_ratio: 3.0
+#   min_barcode_read_length_fraction: 0.9
+#   min_cdna_length_fraction: 0.5
+#   min_orientation_ratio: 3.0
+#   min_set_occupied_fraction: 0.05
+#   hamming1_abundance_ratio: 20.0
+#   pairing_alpha: 0.001                # A8b and B4: error rate of the pairing evidence, in (0, 0.05]
+#   min_arm_concordance: 0.3   # retired: recorded, decides nothing (A8b and B4 judge at pairing_alpha)
+#   warn_arm_concordance: 0.5   # retired: recorded, decides nothing (A8b and B4 judge at pairing_alpha)
+#   max_gex_grna_tso_fraction: 0.5
+#   min_grna_tso_fraction: 0.2
+#   grna_tso_offset: 7
+#   grna_tso_offset_tolerance: 1
+#   grna_tso_max_edit: 3
+#   min_valid_fraction: {gex: 0.3, grna: 0.6}
+#   min_round_exact_fraction: 0.3
+#   warn_round_exact_fraction: 0.5
+#   max_baseline_drop: 0.1
+#   max_offlayout_fraction: 0.01
+#   warn_offlayout_fraction: 0.001
+#   min_overlap_fraction: 0.3   # retired: recorded, decides nothing (A8b and B4 judge at pairing_alpha)
+#   min_arm_overlap: 0.5   # retired: recorded, decides nothing (A8b and B4 judge at pairing_alpha)
+#   min_arm_overlap_barcodes: 100   # retired: recorded, decides nothing (A8b and B4 judge at pairing_alpha)
+#   max_calibration_overlap: 0.9
+#   min_unique_map_fraction: 0.1
+#   warn_unique_map_fraction: 0.33
+#   min_contig_fraction: 0.5
+#   warn_contig_fraction: 0.9
+#   min_valid_barcode_reads: 50000
+#   cell_bound_change_warn: 0.06
+#   cell_bound_change_error: 0.12
+#   cell_rule_disagreement: 0.15
+#   cells_per_well_gross_factor: 3.0
+#   max_guide_not_called_fraction: 0.25
+#   max_copy_fraction: 0.2
+#   min_combinations_per_loaded_cell: 5.0
+#   called_over_loaded_range: [0.1, 0.9]
+#   guide_layout_stop_loss: 0.5   # guide layout: stop when the configured layout loses this share of the usable and of the exact reads a measured layout yields (0.01-1; 1 = never)
+# <<< auto-detect-defaults
+#
+# gex_output:
+#   gene_names: symbol   # bare gene symbols; symbol_genome keeps <gene>_<genome>
+# Barcode sets come from paths.barcode_set_dirs (default
+# references/barcode_sets/custom, then references/barcode_sets/stock); the
+# Parse stock sets named by the kit are imported once per checkout with
+# python scripts/import_stock_barcode_sets.py --parse-dir <paths.splitpipe_dir>.
+# paths.scratch_dir (default $TMPDIR) holds the STAR counter's spool.
+#
+# The splitpipe kit, chemistry and sample_wells above translate to the
+# barcode_layout block below. A config holds one layout form, never both: to
+# switch, uncomment every native-layout region (here and under libraries) and
+# delete splitpipe.kit, splitpipe.chemistry, splitpipe.sample_wells and
+# libraries[].sample_name.
+# >>> native-layout
+# barcode_layout:
+#   schema: 1
+#   read_structure: v3
+#   round1: {sets: [parse-n141_R1_v3_8]}
+#   round2: {sets: [parse-v1]}
+#   round3: {sets: [parse-R3_v3]}
+# <<< native-layout
+
 # --- v1.4: GEX gRNA cross-contamination removal ---
 # Universal RT uses both poly(A) and gRNA probes; this removes the small amount
 # of short gRNA product that escapes the later GEX/gRNA size selection.
@@ -170,30 +267,52 @@ gex_decontamination:
 # in this list. You can flexibly add or remove sublibraries.
 # Each entry maps a GEX sublibrary to its paired gRNA sublibrary.
 # sublibrary_name: Arbitrary label for this pair (e.g., C1, C2).
-# gex_prefix: FASTQ prefix for the GEX library. Used as a keyword/glob search. 
-#             The pipeline executes: find fastq_dir/ -name "*{gex_prefix}*_R1_*fastq.gz"
-#             Test your prefix with this command to ensure it matches your files!
-# grna_prefix: FASTQ prefix for the gRNA library. 
-#              Tested the same way: find fastq_dir/ -name "*{grna_prefix}*_R1_*.fastq.gz"
+# gex_prefix: literal FASTQ name prefix of the GEX library, matched as a whole
+#             token (S1 never matches S10) in R1 names ending in fastq.gz under
+#             paths.fastq_dir, sub-directories included. It is not a glob:
+#             a leading or trailing '*' (written by v2.1 configs) is ignored
+#             with a notice; any other wildcard, whitespace or '/' is an error.
+#             Or list the files under gex_fastqs: [{r1: ..., r2: ...}].
+# grna_prefix: the same for the gRNA library (R1 names ending in .fastq.gz
+#              directly in paths.fastq_dir), or grna_fastqs. Leave it out for
+#              a GEX-only sublibrary: a named grna_prefix must find its FASTQs.
 # sample_name: Biological sample name for metadata annotation. Sublibraries 
 #              sharing a sample_name will be merged.
+# loaded_cells (v3): cells loaded into the sublibrary's sample wells at the
+#              bench; the rank bound of cell calling (docs/MIGRATING_TO_V3.md).
 libraries:
   - sublibrary_name: "C1"
     gex_prefix: "CSMC1"
     grna_prefix: "CSMS12_C1"
     sample_name: "Control"
+    loaded_cells: 16250  # cells loaded into the sample wells (pilot technical audit)
+    # >>> native-layout
+    # samples: {Control: "A1-B12"}
+    # <<< native-layout
   - sublibrary_name: "C2"
     gex_prefix: "CSMC2"
     grna_prefix: "CSMS12_C2"
     sample_name: "Control"
+    loaded_cells: 16250  # cells loaded into the sample wells (pilot technical audit)
+    # >>> native-layout
+    # samples: {Control: "A1-B12"}
+    # <<< native-layout
   - sublibrary_name: "T1"
     gex_prefix: "CSMT1"
     grna_prefix: "CSMS12_T1"
     sample_name: "Treatment"
+    loaded_cells: 18750  # cells loaded into the sample wells (pilot technical audit)
+    # >>> native-layout
+    # samples: {Treatment: "A1-B12"}
+    # <<< native-layout
   - sublibrary_name: "T2"
     gex_prefix: "CSMT2"
     grna_prefix: "CSMS12_T2"
     sample_name: "Treatment"
+    loaded_cells: 18750  # cells loaded into the sample wells (pilot technical audit)
+    # >>> native-layout
+    # samples: {Treatment: "A1-B12"}
+    # <<< native-layout
 
 # --- gRNA Read 1 Structure ---
 # CROPseq-multi (CSM) construct layout (5' → 3' on the cassette):

@@ -192,5 +192,130 @@ class ReservoirTest(unittest.TestCase):
             self.assertNotEqual(stable_seed("L1", "gRNA"), stable_seed("L1", "GEX"))
 
 
+class LayoutDecoderProfileTest(unittest.TestCase):
+    """Decoder profiles run on a whitelist built from a barcode layout."""
+
+    def test_namespace_and_fixed_parts_use_the_layout(self):
+        from scripts import barcode_layout as bl
+        from scripts import barcode_rejection_qc as qc
+        from scripts.barcode_crossover_audit import (
+            DecoderProfile,
+            decoder_call,
+            fixed_parts,
+            make_policy_corrector,
+        )
+
+        custom = Path(__file__).resolve().parents[1] / "references" / "barcode_sets" / "custom"
+        cfg = {
+            "paths": {"output_dir": "/medpop/rgupta/Jiahao/unused", "barcode_set_dirs": [str(custom)]},
+            "barcode_layout": {
+                "schema": 1,
+                "read_structure": "v3",
+                "round1": {"sets": ["csm-B-R1-rank2"]},
+                "round2": {"sets": ["csm-B-L-rank2"]},
+                "round3": {"sets": ["csm-B-L-rank3"]},
+                "samples": {"ctrl": "A1:A12"},
+            },
+            "libraries": [{"sublibrary_name": "S1"}],
+        }
+        layout = bl.load_layout(cfg, None, "S1", quiet=True)
+        whitelist = qc.audit_whitelist(layout)
+        by_wind = {row.wind: seq for seq, row in layout.rounds[1].by_sequence.items()}
+        bc2 = next(iter(layout.rounds[2].by_sequence))
+        bc3 = next(iter(layout.rounds[3].by_sequence))
+        inside = make_amplicon(bc3=bc3, bc2=bc2, bc1=by_wind[1])
+        outside = make_amplicon(bc3=bc3, bc2=bc2, bc1=by_wind[13])
+        self.assertEqual(fixed_parts(inside, whitelist), {1: by_wind[1], 2: bc2, 3: bc3})
+        profile = DecoderProfile("p", make_policy_corrector(whitelist, 1, {}), 50, True)
+        self.assertTrue(decoder_call(profile, inside, whitelist.allowed_bc1_winds)["accepted"])
+        result = decoder_call(profile, outside, whitelist.allowed_bc1_winds)
+        self.assertTrue(result["unrestricted"])
+        self.assertFalse(result["in_namespace"])
+        self.assertFalse(result["accepted"])
+
+
+class AuditLibraryPolicyGridTest(unittest.TestCase):
+    """``audit_library`` end to end on synthetic reads with shrunken windows.
+
+    The harmonized policy loop must apply the same Round-1 namespace test as
+    ``decoder_call``: reads in sample wells count in the enforced rows of
+    ``policy_grid.csv``; reads outside the sample wells do not.
+    """
+
+    def test_policy_grid_namespace_rows(self):
+        import functools
+
+        import pandas as pd
+
+        from scripts import barcode_crossover_audit as audit
+        from scripts import barcode_layout as bl
+        from scripts import barcode_rejection_qc as qc
+
+        custom = Path(__file__).resolve().parents[1] / "references" / "barcode_sets" / "custom"
+        cfg = {
+            "paths": {"output_dir": "/medpop/rgupta/Jiahao/unused", "barcode_set_dirs": [str(custom)]},
+            "barcode_layout": {
+                "schema": 1,
+                "read_structure": "v3",
+                "round1": {"sets": ["csm-B-R1-rank2"]},
+                "round2": {"sets": ["csm-B-L-rank2"]},
+                "round3": {"sets": ["csm-B-L-rank3"]},
+                "samples": {"ctrl": "A1:A12"},
+            },
+            "libraries": [{"sublibrary_name": "S1"}],
+        }
+        layout = bl.load_layout(cfg, None, "S1", quiet=True)
+        by_wind = {row.wind: seq for seq, row in layout.rounds[1].by_sequence.items()}
+        bc2 = sorted(layout.rounds[2].by_sequence)
+        bc3 = sorted(layout.rounds[3].by_sequence)
+        # Reads 0-9 calibrate, reads 10-29 are the evaluation pool (all 20 are
+        # sampled). Pool reads 10-24 lie in sample wells, 25-29 outside them.
+        n_reads, outside = 30, 5
+
+        def read(index):
+            wind = (index % 12) + 1 if index < n_reads - outside else 13 + index % 3
+            umi = f"{index:010d}".translate(str.maketrans("0123456789", "ACGTACGTAC"))
+            return make_amplicon(
+                umi=umi, bc3=bc3[index % 3], bc2=bc2[index % 3], bc1=by_wind[wind]
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            r2 = root / "r2.fastq.gz"
+            with gzip.open(r2, "wt") as handle:
+                for index in range(n_reads):
+                    sequence = read(index)
+                    handle.write(f"@r{index}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+            collect = functools.partial(
+                audit.collect_sample_and_calibration, evaluation_pool=(10, 30)
+            )
+            with patch.object(audit.barcode_qc, "load_audit_config", return_value=cfg), \
+                patch.object(audit.barcode_qc, "config_layout", return_value=layout), \
+                patch.object(audit.barcode_contract, "load_layout_contract", return_value=layout), \
+                patch.object(audit, "resolve_r2_paths", return_value=[r2]), \
+                patch.object(audit, "load_full_run_validity", return_value=(100, 90)), \
+                patch.object(audit, "collect_sample_and_calibration", collect), \
+                patch.object(audit, "STEP1A_CALIBRATION", (0, 10)), \
+                patch.object(audit, "STEP2_CALIBRATION", (0, 10)):
+                task_dir = audit.audit_library(
+                    root / "config.yaml", root / "output", root / "work", "S1",
+                    evaluation_reads=20,
+                )
+            grid = pd.read_csv(task_dir / "policy_grid.csv")
+            decoder = pd.read_csv(task_dir / "decoder_summary.csv")
+
+        self.assertEqual(len(grid), 2 * 2 * 3 * 2)
+        for (arm, calibration, distance), rows in grid.groupby(
+            ["input_arm", "calibration_arm", "maximum_edit_distance"]
+        ):
+            counts = dict(zip(rows["namespace_enforced"], rows["accepted_reads"]))
+            with self.subTest(arm=arm, calibration=calibration, distance=distance):
+                self.assertEqual(counts[False], 20)
+                self.assertEqual(counts[True], 20 - outside)
+        future = decoder[decoder["decoder"] == "step2_future_contract_aligned"]
+        self.assertEqual(future["valid_intended_namespace_reads"].tolist(), [15, 15])
+        self.assertEqual(future["accepted_reads"].tolist(), [15, 15])
+
+
 if __name__ == "__main__":
     unittest.main()

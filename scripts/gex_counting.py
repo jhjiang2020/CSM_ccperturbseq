@@ -1,12 +1,22 @@
-"""Shared compatibility-set molecule counting, Parse cell calls and sparse products.
+"""Shared molecule counting, native cell calls and sparse products of GEX Step 1a.
 
-STAR and kallisto adapters supply evidence; assignment and UMI policies are
-independent of the aligner. No vendor installation is modified.
+STAR (unique and fractional) and kallisto adapters supply compatibility
+evidence; assignment and UMI policies are independent of the aligner. The run
+context (`gex_run_context.GexRunContext`) supplies sample masks, well labels,
+thresholds and the cell call; no vendor code is imported.
+
+Product contract (DESIGN.md section 7.6): `process/tscp_assignment.csv.gz`
+(deterministic gzip), the `aw_uf_*` process tables, `agg_sample_summary.csv`
+with one row per sample, and per sample `DGE_unfiltered` (always) and
+`DGE_filtered` (when the sample called). Gene names follow decision D7: the
+bare symbol made unique (`unique_gene_names`); `var` carries `gene_id`,
+`gene_name` and `genome`. Every H5AD goes through `legacy_string_frames`.
 """
 from __future__ import annotations
 
 import shutil
 import time
+from array import array
 from collections import Counter
 from pathlib import Path
 
@@ -15,11 +25,61 @@ import pandas as pd
 from scipy import io as sio, sparse
 
 try:
-    from scripts.gex_alignment import atomic_json
+    from scripts.gex_alignment import atomic_json, gene_cap
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.gex_alignment"):
+        raise
+    from gex_alignment import atomic_json, gene_cap
+try:
     from scripts.kallisto_count_parallel import barcode_shards, count_shards
-except ModuleNotFoundError:
-    from gex_alignment import atomic_json
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.kallisto_count_parallel"):
+        raise
     from kallisto_count_parallel import barcode_shards, count_shards
+try:
+    import scripts.gex_stats as gex_stats
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.gex_stats"):
+        raise
+    import gex_stats
+
+
+TSCP_ASSIGNMENT_NAME = "tscp_assignment.csv.gz"
+LEGACY_TSCP_ASSIGNMENT_NAME = "tscp_assignment.csv"
+SAMPLE_SUMMARY_NAME = "agg_sample_summary.csv"
+GENE_NAME_STYLES = ("symbol", "symbol_genome")
+
+# dtype of every column of cell_metadata.csv and the assignment tables that a
+# reader must not leave to inference (DESIGN.md section 7.6).
+CELL_METADATA_DTYPES = {
+    "bc_wells": str, "bc1_wind": "int64", "bc2_wind": "int64", "bc3_wind": "int64",
+    "bc1_well": str, "bc2_well": str, "bc3_well": str, "bc1_set": str,
+    "sublibrary": str, "sample": str,
+}
+
+
+class CellCallingFailed(RuntimeError):
+    """At least one sample could not be called; products are written, nothing is sealed."""
+
+
+def cell_metadata_dtypes(columns) -> dict:
+    """``CELL_METADATA_DTYPES`` restricted to ``columns`` (for ``pandas.read_csv``)."""
+    columns = set(columns)
+    return {name: dtype for name, dtype in CELL_METADATA_DTYPES.items() if name in columns}
+
+
+def read_cell_metadata(path) -> pd.DataFrame:
+    """Read a ``cell_metadata.csv`` with the explicit dtype map; index ``bc_wells``."""
+    header = pd.read_csv(path, nrows=0).columns
+    obs = pd.read_csv(path, dtype=cell_metadata_dtypes(header), keep_default_na=False,
+                      na_values={"tscp_exonic": ["", "nan", "NaN"]})
+    obs = obs.set_index("bc_wells")
+    obs.index = pd.Index(np.asarray(obs.index, dtype=object), dtype=object, name="bc_wells")
+    for column in obs:
+        if pd.api.types.is_string_dtype(obs[column].dtype) and not isinstance(
+                obs[column].dtype, pd.CategoricalDtype):
+            obs[column] = obs[column].astype(object)
+    return obs
 
 
 def read_features(reference, transcript_names):
@@ -37,20 +97,80 @@ def read_features(reference, transcript_names):
     return features.set_index("transcript_id").loc[names].reset_index()
 
 
+_INT32_MAX = int(np.iinfo(np.int32).max)
+# Entries checked per step when confirming CSR order (bounds the temporary arrays).
+_ORDER_CHECK_BLOCK = 1 << 24
+
+
+def _csr_index_dtype(n_rows, n_columns, n_entries):
+    """Index dtype that ``csr_matrix((data, (rows, columns)), shape)`` ends with.
+
+    scipy (1.17 source: ``_coo.py`` COO constructor and ``_coo_to_compressed``)
+    keeps int32 unless max(rows, columns) or max(entries, columns) exceeds
+    2**31 - 1; then indices and indptr are int64.
+    """
+    return sparse.get_index_dtype(maxval=max(n_rows, n_columns, n_entries))
+
+
+def _in_csr_order(row, column, n_columns):
+    """Rows nondecreasing, columns strictly increasing within a row and in range."""
+    if not len(row):
+        return True
+    if int(column.min()) < 0 or int(column.max()) >= n_columns:
+        return False
+    for start in range(0, len(row) - 1, _ORDER_CHECK_BLOCK):
+        stop = min(start + _ORDER_CHECK_BLOCK, len(row) - 1)
+        r0, r1 = row[start:stop], row[start + 1:stop + 1]
+        c0, c1 = column[start:stop], column[start + 1:stop + 1]
+        if not np.all((r1 > r0) | ((r1 == r0) & (c1 > c0))):
+            return False
+    return True
+
+
 def matrix_from_database(connection, table, cells, n_features, integer=False):
+    """(cells x features) CSR matrix of ``SUM(n)`` per (well, feature).
+
+    The rows are read into typed buffers (8 B value, 4 B column, 4 B row per
+    entry) instead of Python lists of boxed numbers, and, because the query
+    returns them ordered by (well, feature) with ``cells`` sorted, the CSR
+    arrays are built directly, without a COO step. The result equals the former
+    ``csr_matrix((values, (rows, columns)), shape)`` in data, indices, indptr,
+    dtypes (including the switch to int64 indices) and shape; rows that are not
+    in CSR order go through that construction unchanged.
+    """
     cell_index = {name: index for index, name in enumerate(cells)}
-    rows, columns, values = [], [], []
+    shape = (len(cells), n_features)
+    rows = array("i" if shape[0] <= _INT32_MAX else "q")
+    columns = array("i" if n_features <= _INT32_MAX else "q")
+    values = array("d")
     for well, feature, count in connection.execute(
         f"SELECT well,feature,SUM(n) FROM {table} GROUP BY well,feature ORDER BY well,feature"
     ):
         rows.append(cell_index[well])
         columns.append(feature)
         values.append(count)
-    dtype = np.int64 if integer else np.float64
     if integer and any(float(value) != int(value) for value in values):
         raise ValueError("Fractional counts must not be cast to integers")
-    return sparse.csr_matrix((np.array(values, dtype=dtype), (rows, columns)),
-                             shape=(len(cells), n_features))
+    data = np.frombuffer(values, dtype=np.float64)
+    if integer:
+        data = data.astype(np.int64)
+    del values
+    row = np.frombuffer(rows, dtype=rows.typecode)
+    column = np.frombuffer(columns, dtype=columns.typecode)
+    if not _in_csr_order(row, column, n_features):
+        return sparse.csr_matrix((data, (row, column)), shape=shape)
+    index_dtype = _csr_index_dtype(shape[0], shape[1], len(data))
+    indptr = np.zeros(shape[0] + 1, dtype=index_dtype)
+    np.cumsum(np.bincount(row, minlength=shape[0]), out=indptr[1:])
+    del row, rows
+    indices = column.astype(index_dtype, copy=False)
+    del column, columns
+    matrix = sparse.csr_matrix((data, indices, indptr), shape=shape, copy=False)
+    if matrix.indices.dtype != index_dtype:
+        # scipy narrows int64 index arrays whose values fit in int32; keep its COO-path choice.
+        matrix.indices = matrix.indices.astype(index_dtype)
+        matrix.indptr = matrix.indptr.astype(index_dtype)
+    return matrix
 
 
 def whole_molecule_totals(matrix):
@@ -65,15 +185,21 @@ def whole_molecule_totals(matrix):
 def count_evidence(connection, classes, tx_features, gene_features, lookup, database,
                    assignment_path, options, *, aligned_reads, min_reads=1, kernel=None,
                    mutation_function=None, threads=1, diagnostics=None,
-                   reference_seconds=0.0, spool_seconds=0.0):
-    """Count backend-neutral compatibility evidence from a disk-backed read spool."""
+                   reference_seconds=0.0, spool_seconds=0.0, release_inputs=False):
+    """Count backend-neutral compatibility evidence from a disk-backed read spool.
+
+    ``release_inputs=True`` hands ``classes`` and ``lookup`` over: both are
+    emptied in place once the barcode shards are counted, before the matrix is
+    built (nothing after the shards reads them). The caller must not use them
+    afterwards.
+    """
     try:
         return _count_evidence(
             connection, classes, tx_features, gene_features, lookup, database,
             assignment_path, options, aligned_reads=aligned_reads, min_reads=min_reads,
             kernel=kernel, mutation_function=mutation_function, threads=threads,
             diagnostics=diagnostics, reference_seconds=reference_seconds,
-            spool_seconds=spool_seconds)
+            spool_seconds=spool_seconds, release_inputs=release_inputs)
     finally:
         # Validation can fail before the spool is closed for worker handoff.
         # Release the handle on that path too, including on shared filesystems.
@@ -82,22 +208,22 @@ def count_evidence(connection, classes, tx_features, gene_features, lookup, data
 
 def _count_evidence(connection, classes, tx_features, gene_features, lookup, database,
                     assignment_path, options, *, aligned_reads, min_reads, kernel,
-                    mutation_function, threads, diagnostics, reference_seconds, spool_seconds):
+                    mutation_function, threads, diagnostics, reference_seconds, spool_seconds,
+                    release_inputs=False):
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
         raise ValueError("Counting threads must be a positive integer")
     gene_features = gene_features.reset_index(drop=True).copy()
     gene_features = gene_features.loc[:, ["gene_id", "gene_name", "genome"]].copy()
     gene_features["gene_name"] = gene_features["gene_name"].fillna(gene_features["gene_id"])
-    gene_features = gene_features.astype(str)
-    # Parse's in-memory reference quotes symbols for its manual CSV writer.
-    # The DGE CSV reader removes those quotes before constructing feature names.
-    gene_features["gene_name"] = gene_features["gene_name"].str.strip('"')
+    gene_features = gene_features.astype(str).astype(object)
+    # Gene tables of Parse-made references quote symbols; products carry bare names.
+    gene_features["gene_name"] = gene_features["gene_name"].str.strip('"').astype(object)
     if gene_features["gene_id"].duplicated().any():
-        raise ValueError("Parse gene IDs must be unique")
+        raise ValueError("Reference gene IDs must be unique (paths.genome_dir all_genes.csv)")
     gene_index = {gene: index for index, gene in enumerate(gene_features["gene_id"])}
     unknown = set(tx_features["gene_id"]) - set(gene_index)
     if unknown:
-        raise ValueError(f"Assigned genes absent from Parse reference: {sorted(unknown)[:10]}")
+        raise ValueError(f"Assigned genes absent from the GEX reference gene table: {sorted(unknown)[:10]}")
     native_annotation = {row.gene_id: (row.genome, row.gene_name)
                          for row in gene_features.itertuples()}
     for row in tx_features.itertuples():
@@ -117,6 +243,8 @@ def _count_evidence(connection, classes, tx_features, gene_features, lookup, dat
             if ec in multigene_ecs
         )
     include_transcripts = options["output_level"] in ("both", "transcript")
+    # Gene cap (DESIGN.md D22 ruling): kallisto fractional only; 0 = off.
+    cap = gene_cap(options)
     class_evidence = {ec: (frozenset(tx_genes[target] for target in targets), frozenset(targets))
                       for ec, targets in classes.items()}
     ranges = barcode_shards(connection, threads)
@@ -126,15 +254,45 @@ def _count_evidence(connection, classes, tx_features, gene_features, lookup, dat
     context = dict(lookup=lookup, classes=classes, tx_genes=tx_genes, options=options,
                    annotation=native_annotation, gene_index=gene_index, min_reads=min_reads,
                    include_transcripts=include_transcripts, kernel=kernel,
-                   mutation_function=mutation_function, class_evidence=class_evidence)
+                   mutation_function=mutation_function, class_evidence=class_evidence,
+                   max_genes_per_molecule=cap)
     connection, counters = count_shards(database, assignment_path, ranges, workers, context)
     stats.update(counters)
+    if "max_genes_per_molecule" in options:
+        # Recorded on the kallisto route only (STAR options carry no cap).
+        stats["max_genes_per_molecule"] = cap
+    if cap:
+        stats.setdefault("capped_molecules", 0)
+        stats.setdefault("assignment_rows", 0)
+    if release_inputs:
+        # The workers have exited and count_shards has cleared its module reference;
+        # from here on only the result database is read. Free the evidence
+        # structures before the matrix build (remedy R3, reports/kallisto_memory.md).
+        del context
+        class_evidence.clear()
+        classes.clear()
+        lookup.clear()
     correction_seconds = time.perf_counter() - phase_started
     phase_started = time.perf_counter()
     try:
         cells = [row[0] for row in connection.execute("SELECT DISTINCT well FROM gene_counts ORDER BY well")]
         if not cells:
+            all_capped = (connection.execute("SELECT COALESCE(SUM(n),0) FROM capped").fetchone()[0]
+                          if cap else 0)
+            if all_capped:
+                # Every counted molecule was capped: name the cap, not the reference.
+                raise ValueError(
+                    f"No gene-resolved molecules: all {all_capped} counted molecules have more than "
+                    f"{cap} candidate genes and were capped (gex_alignment.kallisto.max_genes_per_molecule"
+                    f" = {cap}); inspect reference/strand settings, or raise the cap (0 = off)")
             raise ValueError("No gene-resolved molecules; inspect reference/strand/assignment settings")
+        capped = {}
+        if cap:
+            # A barcode whose counted molecules were all capped keeps its row (empty
+            # in the matrix), so the barcode set and the cell call stay as uncapped.
+            cells = [row[0] for row in connection.execute(
+                "SELECT well FROM gene_counts UNION SELECT well FROM capped ORDER BY well")]
+            capped = dict(connection.execute("SELECT well,SUM(n) FROM capped GROUP BY well"))
         gene_matrix = matrix_from_database(connection, "gene_counts", cells, len(gene_features),
                                            integer=options["gene_assignment"] == "unique")
         tx_matrix = (matrix_from_database(connection, "tx_counts", cells, len(tx_features),
@@ -146,13 +304,21 @@ def _count_evidence(connection, classes, tx_features, gene_features, lookup, dat
     gene_features["feature_type"] = "gene"
     gene_features["feature_id"] = gene_features["gene_id"]
     tx_features["feature_id"] = tx_features["transcript_id"]
-    obs = pd.DataFrame(index=pd.Index(cells, name="bc_wells"))
-    obs["tscp_count"] = whole_molecule_totals(gene_matrix)
+    obs = pd.DataFrame(index=pd.Index(np.asarray(cells, dtype=object), dtype=object, name="bc_wells"))
+    if cap:
+        # tscp_count describes the barcode: gene-assigned molecules (matrix row sum)
+        # plus capped ones. tscp_capped is the capped part (DESIGN.md D22 ruling, item 2).
+        capped_counts = np.asarray([capped.get(cell, 0) for cell in cells], dtype=np.int64)
+        obs["tscp_count"] = whole_molecule_totals(gene_matrix) + capped_counts
+        obs["tscp_capped"] = capped_counts
+        stats["capped_molecules_in_tscp"] = int(capped_counts.sum())
+        stats["capped_molecule_share"] = (stats["capped_molecules"] / stats["molecules"]
+                                          if stats["molecules"] else 0.0)
+    else:
+        obs["tscp_count"] = whole_molecule_totals(gene_matrix)
     obs["gene_count"] = np.asarray((gene_matrix > 0).sum(axis=1)).ravel()
-    obs["mread_count"] = [support.get(cell, 0) for cell in cells]
-    for index in range(3):
-        obs[f"bc{index + 1}_wind"] = [cell.split("_")[index] for cell in cells]
-    # The precise genomic exonic fraction is unavailable from native ECs.
+    obs["mread_count"] = np.asarray([support.get(cell, 0) for cell in cells], dtype=np.int64)
+    # The precise genomic exonic fraction is not reported by the native counter.
     obs["tscp_exonic"] = np.nan
     if diagnostics is not None:
         diagnostics.update(reference_seconds=reference_seconds, spool_seconds=spool_seconds,
@@ -162,7 +328,90 @@ def _count_evidence(connection, classes, tx_features, gene_features, lookup, dat
     return gene_matrix, gene_features, tx_matrix, tx_features, obs, dict(stats)
 
 
-def write_product(directory, matrix, features, obs, provenance, level="gene"):
+# --------------------------------------------------------------------------
+# Gene names (DESIGN.md section 7.6, decision D7)
+# --------------------------------------------------------------------------
+
+
+def unique_gene_names(names, join="-"):
+    """Make names unique like ``anndata.utils.make_index_unique``.
+
+    The first occurrence stays bare; later ones get ``-1``, ``-2``, ...,
+    skipping any name already present.
+    """
+    names = [str(name) for name in names]
+    taken = set(names)
+    seen, counter, result = set(), Counter(), []
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            result.append(name)
+            continue
+        while True:
+            counter[name] += 1
+            candidate = f"{name}{join}{counter[name]}"
+            if candidate not in taken:
+                taken.add(candidate)
+                result.append(candidate)
+                break
+    return result
+
+
+def gene_var_names(features: pd.DataFrame, style: str = "symbol") -> list[str]:
+    """Var names of a gene-level product, in the row order of ``features``.
+
+    name = ``gene_name``, or ``gene_id`` when the name is empty; ``symbol``
+    keeps it bare, ``symbol_genome`` appends ``_<genome>`` (duplicates then
+    read ``X_<genome>-<n>``). With more than one genome, ``symbol`` requires
+    the symbols to be unique across genomes.
+    """
+    if style not in GENE_NAME_STYLES:
+        raise ValueError(f"config key gex_output.gene_names must be one of {', '.join(GENE_NAME_STYLES)}; "
+                         f"got {style!r}")
+    names = features["gene_name"].astype(object).where(features["gene_name"].notna(), "")
+    names = [str(name).strip('"') or str(gene) for name, gene in zip(names, features["gene_id"])]
+    genomes = [str(genome) for genome in features["genome"]]
+    if style == "symbol_genome":
+        return unique_gene_names([f"{name}_{genome}" for name, genome in zip(names, genomes)])
+    if len(set(genomes)) > 1:
+        owners: dict[str, set] = {}
+        for name, genome in zip(names, genomes):
+            owners.setdefault(name, set()).add(genome)
+        shared = sorted(name for name, found in owners.items() if len(found) > 1)
+        if shared:
+            raise ValueError(
+                f"gex_output.gene_names is symbol, but {len(shared)} symbol(s) occur in more than one "
+                f"genome ({', '.join(shared[:5])}); set gex_output.gene_names: symbol_genome")
+    return unique_gene_names(names)
+
+
+def legacy_string_frames(adata):
+    """Plain object strings in ``obs`` and ``var`` so older readers open the file.
+
+    Indexes and pandas string-dtype columns become ``object``; a string column
+    with missing values becomes categorical (a missing value cannot be stored in
+    an object string column); categoricals stay categorical.
+    """
+    for frame in (adata.obs, adata.var):
+        frame.index = pd.Index(np.asarray(frame.index, dtype=object), dtype=object, name=frame.index.name)
+        for column in list(frame.columns):
+            values = frame[column]
+            if isinstance(values.dtype, pd.CategoricalDtype):
+                continue
+            if isinstance(values.dtype, pd.StringDtype) or (
+                    values.dtype == object and values.map(lambda v: isinstance(v, str) or v is None
+                                                          or (isinstance(v, float) and np.isnan(v))).all()
+                    and len(values)):
+                if values.isna().any():
+                    categories = pd.Index(values.dropna().astype(str).unique().astype(object), dtype=object)
+                    frame[column] = pd.Categorical(values, categories=categories)
+                else:
+                    frame[column] = pd.Series(np.asarray(values.astype(str), dtype=object),
+                                              index=frame.index, dtype=object)
+    return adata
+
+
+def write_product(directory, matrix, features, obs, provenance, level="gene", gene_names="symbol"):
     import anndata as ad
 
     directory = Path(directory)
@@ -170,6 +419,9 @@ def write_product(directory, matrix, features, obs, provenance, level="gene"):
     matrix = matrix.tocsr()
     if matrix.shape != (len(obs), len(features)):
         raise ValueError("Matrix dimensions disagree with ordered feature/cell metadata")
+    if "tscp_capped" in obs.columns:
+        # Gene cap in force: molecules of this product's barcodes written to no gene.
+        provenance = dict(provenance, capped_molecules=int(obs["tscp_capped"].sum()))
     obs = obs.copy()
     obs["matrix_count"] = np.asarray(matrix.sum(axis=1)).ravel()
     obs["matrix_feature_count"] = np.asarray((matrix > 0).sum(axis=1)).ravel()
@@ -181,36 +433,125 @@ def write_product(directory, matrix, features, obs, provenance, level="gene"):
                     index=(level == "gene"))
     var = features.copy()
     if level == "gene":
-        var.index = pd.Index(var["gene_name"].fillna(var["gene_id"]) + "_" + var["genome"], name="gene")
+        var.index = pd.Index(np.asarray(gene_var_names(features, gene_names), dtype=object),
+                             dtype=object, name="gene")
     else:
-        var.index = pd.Index(var["transcript_id"], name="transcript")
-    # Parse enables pandas' future string inference. Write legacy H5AD string
-    # encodings without changing global pandas/AnnData settings in production.
-    for frame in (obs, var):
-        frame.index = pd.Index(np.asarray(frame.index, dtype=object), dtype=object, name=frame.index.name)
-        for column in frame:
-            values = frame[column]
-            if isinstance(values.dtype, pd.StringDtype):
-                if values.isna().any():
-                    categories = pd.Index(values.dropna().unique().astype(object), dtype=object)
-                    frame[column] = pd.Categorical(values, categories=categories)
-                else:
-                    frame[column] = values.astype(object)
+        var.index = pd.Index(np.asarray(var["transcript_id"], dtype=object), dtype=object, name="transcript")
     adata = ad.AnnData(X=matrix, obs=obs.copy(), var=var)
+    before = list(adata.var_names)
     adata.var_names_make_unique()
-    # Older AnnData index setters re-infer strings even from object indices.
-    for frame in (adata.obs, adata.var):
-        frame.index = pd.Index(np.asarray(frame.index, dtype=object), dtype=object, name=frame.index.name)
-    adata.layers["counts"] = matrix.copy()
+    if list(adata.var_names) != before:
+        raise ValueError(f"{directory}: var names were not unique after gene naming")
+    legacy_string_frames(adata)
+    # The same matrix, not a copy: written bytes are identical and one CSR copy less is held.
+    adata.layers["counts"] = matrix
     adata.uns["gex_quantification"] = provenance
     adata.write_h5ad(directory / "anndata.h5ad", convert_strings_to_categoricals=False)
 
 
-def publish_samples(spipe, root, matrices, options, provenance):
-    """Use Parse's initialized sample masks and original cell-cutoff method."""
+# --------------------------------------------------------------------------
+# Per-sample products (DESIGN.md sections 7.5 and 7.6)
+# --------------------------------------------------------------------------
+
+
+def _fraction(numerator, denominator):
+    if numerator is None or not denominator:
+        return np.nan
+    return float(numerator) / float(denominator)
+
+
+def sample_summary(context, obs, qc, stats_rows, assigned_read_support) -> pd.DataFrame:
+    """``agg_sample_summary.csv``: one row per sample, with the loading record.
+
+    ``valid_barcode_fraction = reads_valid_barcode / number_of_reads``,
+    ``transcriptome_map_fraction = reads_map_transcriptome / reads_valid_barcode``
+    (library level), ``sequencing_saturation = 1 - sum(tscp_count) /
+    sum(mread_count)`` over the sample's barcodes.
+    """
+    valid = stats_rows.get("reads_valid_barcode")
+    records = {record["sample"]: record for record in qc["cell_calling"]}
+    sublibrary = qc["loading"]["sublibrary"]
+    rows = []
+    for sample in context.sample_names():
+        sample_obs = obs.loc[context.sample_mask(obs, sample)]
+        record = records[sample]
+        loading = record["loading"]
+        mreads = float(sample_obs["mread_count"].sum())
+        rows.append({
+            "sample": sample,
+            "sublibrary": context.library,
+            "sample_well_count": record["n_sample_wells"],
+            "number_of_cells": record["cells"] if record["ok"] else np.nan,
+            "cell_tscp_cutoff": record["threshold"] if record["ok"] else np.nan,
+            "number_of_tscp": int(sample_obs["tscp_count"].sum()),
+            "number_of_mreads": int(mreads),
+            "sequencing_saturation": (1 - float(sample_obs["tscp_count"].sum()) / mreads) if mreads else np.nan,
+            "valid_barcode_fraction": _fraction(valid, stats_rows.get("number_of_reads")),
+            "transcriptome_map_fraction": _fraction(assigned_read_support, valid),
+            "cell_calling_status": record["status"],
+            "cell_bound": record["cell_bound"],
+            "cell_bound_source": record["cell_bound_source"],
+            "loaded_cells": sublibrary["loaded_cells"],
+            "loaded_cells_sample": loading["loaded_cells_sample"],
+            "called_over_loaded": loading["called_over_loaded"],
+            "barcode_space": sublibrary["barcode_space"],
+            "combinations_per_loaded_cell": sublibrary["combinations_per_loaded_cell"],
+            "occupancy": sublibrary["occupancy"],
+            "expected_fraction_cells_sharing_barcode": sublibrary["expected_fraction_cells_sharing_barcode"],
+            "expected_doublets_among_called_barcodes": sublibrary["expected_doublets_among_called_barcodes"],
+        })
+    frame = pd.DataFrame(rows)
+    for column in ("sample", "sublibrary", "cell_calling_status", "cell_bound_source"):
+        frame[column] = frame[column].astype(object)
+    return frame
+
+
+def _genome_sums(gene_matrix, mask):
+    """Row sums over the columns in ``mask``.
+
+    When every column is selected (one genome) the full matrix is summed: the
+    column slice would be a full copy holding the same entries in the same order,
+    so the sums are bit-identical.
+    """
+    selected = gene_matrix if mask.all() else gene_matrix[:, mask]
+    return np.asarray(selected.sum(axis=1)).ravel()
+
+
+def _species(gene_matrix, genes, obs, purity):
+    genomes = sorted(genes["genome"].unique())
+    species_counts = np.column_stack([
+        _genome_sums(gene_matrix, genes["genome"].eq(genome).to_numpy())
+        for genome in genomes
+    ])
+    # Shares of the gene-assigned molecules: capped molecules have no genome.
+    assigned = obs["tscp_count"].to_numpy()
+    if "tscp_capped" in obs.columns:
+        assigned = assigned - obs["tscp_capped"].to_numpy()
+    fractions = species_counts / np.maximum(assigned[:, None], 1)
+    # Strict: a cell belongs to one genome when its share is above the purity.
+    return [genomes[int(np.argmax(row))] if len(genomes) == 1 or max(row) > purity
+            else "multiplet" for row in fractions]
+
+
+def publish_samples(context, root, matrices, options, provenance):
+    """Write process tables, per-sample DGE products, the QC record and the summary.
+
+    Every sample gets ``DGE_unfiltered``; a sample whose call succeeded gets
+    ``DGE_filtered``. Failures (a failed call, a pinned bound under
+    ``auto_detect.on_cell_bound: error``, more cells than loaded) are recorded
+    in ``process/cell_calling_qc.json`` and raise ``CellCallingFailed`` after
+    every product is written, so the library is not sealed.
+    """
     gene_matrix, genes, tx_matrix, transcripts, obs, stats = matrices
-    minimum = spipe.get_par_val("mol_awuf_tscp_thresh", as_int=True)
-    obs["in_mat"] = (obs["tscp_count"] >= minimum).astype(int)
+    root = Path(root)
+    thresholds = context.thresholds
+    obs = obs.copy()
+    annotations = context.cell_annotations(obs.index)
+    for column in annotations:
+        obs[column] = annotations[column]
+    obs["in_mat"] = (obs["tscp_count"] >= thresholds.unfiltered_matrix_min_tscp).astype(int)
+    obs["species"] = pd.Series(_species(gene_matrix, genes, obs, thresholds.species_purity),
+                               index=obs.index, dtype=object)
     process = root / "process"
     process.mkdir(parents=True, exist_ok=True)
     obs.to_csv(process / "aw_uf_bc_counts.csv")
@@ -218,56 +559,54 @@ def publish_samples(spipe, root, matrices, options, provenance):
     awuf = obs["in_mat"].to_numpy().astype(bool)
     sio.mmwrite(process / "aw_uf_count_matrix.mtx", gene_matrix[awuf])
     obs.loc[awuf].to_csv(process / "aw_uf_cell_metadata.csv")
-    sample_qc = {}
-    # Multi-genome classification uses the same strict dominant-species threshold.
-    purity = spipe.get_par_val("dge_species_purity_thresh", as_float=True)
-    genomes = sorted(genes["genome"].unique())
-    species_counts = np.column_stack([
-        np.asarray(gene_matrix[:, genes["genome"].eq(genome).to_numpy()].sum(axis=1)).ravel()
-        for genome in genomes
-    ])
-    fractions = species_counts / np.maximum(obs["tscp_count"].to_numpy()[:, None], 1)
-    obs["species"] = [genomes[int(np.argmax(row))] if len(genomes) == 1 or max(row) >= purity
-                      else "multiplet" for row in fractions]
-    for sample in spipe.get_samples():
+
+    calls = {}
+    primary_level = "transcript" if options["output_level"] == "transcript" else "gene"
+    primary = tx_matrix if primary_level == "transcript" else gene_matrix
+    features = transcripts if primary_level == "transcript" else genes
+    for sample in context.sample_names():
         if options["output_level"] != "both":
             for suffix in ("filtered", "unfiltered"):
-                stale = root / sample.get_name() / f"DGE_transcript_{suffix}"
+                stale = root / sample / f"DGE_transcript_{suffix}"
                 if stale.is_dir():
                     shutil.rmtree(stale)
-        sample_obs = sample.bc_df_for_sample(obs).copy()
-        sample_obs = sample_obs[sample_obs["in_mat"] > 0]
-        if sample_obs.empty:
-            raise ValueError(f"No molecules in the allowed wells for {sample.get_name()}")
-        threshold = options["cell_umi_threshold"]
-        if threshold is None:
-            ok, recipe = spipe.get_tscp_cutoff(sample_obs[["tscp_count"]], sample)
-            if not ok:
-                raise ValueError(f"Parse cell calling failed for {sample.get_name()}: {recipe}")
-            threshold = recipe["cell_tscp_cutoff"]
+        sample_obs = obs.loc[context.sample_mask(obs, sample)]
+        counts = sample_obs["tscp_count"].to_numpy()
+        call = context.call_cells(sample, counts)
+        calls[sample] = (counts, call)
+        cutoffs = [("unfiltered", thresholds.unfiltered_product_min_tscp)]
+        if call.ok:
+            cutoffs.append(("filtered", call.threshold))
         else:
-            recipe = {"cell_call": "given_umi_threshold", "cell_tscp_cutoff": threshold}
-        sample_obs["sample"] = sample.get_name()
-        for index in range(3):
-            barcode_data = spipe.get_bc_info().get_bc_data(index + 1)
-            seq_to_wind = spipe.get_bc_info().get_seq_to_windzp(index + 1)
-            well_map = {str(seq_to_wind[row.sequence]): str(row.well)
-                        for row in barcode_data.itertuples()}
-            sample_obs[f"bc{index + 1}_well"] = sample_obs[f"bc{index + 1}_wind"].map(well_map)
-        for filtered, cutoff in ((False, spipe.get_par_val("dge_tscp_cut_umin", as_int=True)),
-                                 (True, threshold)):
+            stale = root / sample / "DGE_filtered"
+            if stale.is_dir():
+                shutil.rmtree(stale)
+        for suffix, cutoff in cutoffs:
             selected = sample_obs[sample_obs["tscp_count"] >= cutoff].copy()
             rows = obs.index.get_indexer(selected.index)
-            suffix = "filtered" if filtered else "unfiltered"
-            primary_level = "transcript" if options["output_level"] == "transcript" else "gene"
-            primary = tx_matrix if primary_level == "transcript" else gene_matrix
-            features = transcripts if primary_level == "transcript" else genes
-            write_product(root / sample.get_name() / f"DGE_{suffix}", primary[rows], features,
-                          selected, dict(provenance, feature_level=primary_level), primary_level)
+            write_product(root / sample / f"DGE_{suffix}", primary[rows], features,
+                          selected, dict(provenance, feature_level=primary_level), primary_level,
+                          gene_names=context.gene_names)
             if options["output_level"] == "both":
-                write_product(root / sample.get_name() / f"DGE_transcript_{suffix}",
+                write_product(root / sample / f"DGE_transcript_{suffix}",
                               tx_matrix[rows], transcripts, selected,
                               dict(provenance, feature_level="transcript"), "transcript")
-        sample_qc[sample.get_name()] = dict(recipe, called_cells=int((sample_obs["tscp_count"] >= threshold).sum()))
-    atomic_json(process / ("kallisto_qc.json" if options.get("backend", "kallisto") == "kallisto" else "star_qc.json"), dict(stats, samples=sample_qc,
-                                                  exonic_fraction="unavailable_from_native_equivalence_classes"))
+    qc = context.cell_calling_qc(calls)
+    context.write_cell_calling_qc(qc)
+    stats_rows = gex_stats.read_pre_align_stats(str(process))
+    summary = sample_summary(context, obs, qc, stats_rows, stats.get("assigned_read_support"))
+    summary.to_csv(root / SAMPLE_SUMMARY_NAME, index=False)
+    backend = options.get("backend", "kallisto")
+    atomic_json(process / f"{backend}_qc.json",
+                dict(stats, samples={record["sample"]: record for record in qc["cell_calling"]},
+                     cell_calling_status=qc["status"],
+                     exonic_fraction="not_reported_by_the_native_counter"))
+    if qc["failures"]:
+        lines = [f"{failure['sublibrary']}/{failure['sample']} (wells {','.join(failure['sample_wells'])}): "
+                 + "; ".join(failure["errors"]) for failure in qc["failures"]]
+        raise CellCallingFailed(
+            "GEX cell calling failed; products are written but the library is not sealed. "
+            + " | ".join(lines)
+            + ". A changed cell_calling key (cell_umi_threshold, loaded cells, bounds) changes the "
+              "settings identity recorded by preprocessing, so the rerun needs a new paths.output_dir")
+    return qc

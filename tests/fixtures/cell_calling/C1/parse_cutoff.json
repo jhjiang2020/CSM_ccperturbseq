@@ -1,0 +1,51 @@
+{
+  "library": "C1",
+  "sample": "Control",
+  "source_directory": "<paths.output_dir>/gex_C1/Control/report/",
+  "source_sha256": {
+    "sample_all_stats.csv": "96d97ef10dd19e975b73a0161c1a9a192436d52b385abc7d790de39a9a5aabc5",
+    "tscp_counts.csv": "b1ff1d0ec5256db3e5e9f7d2d6dd09b75d848c0431cb2faaebdd2c6dbf672e85",
+    "tscp_cutoff_calc.csv": "b21b77ef870818c8583afc8be1cfb187dbf7b26e060dc94416429478495655ec"
+  },
+  "n_barcodes": 215262,
+  "tscp_cutoff_calc": {
+    "cell_call": "get_tscp_cutoff",
+    "cell_tscp_cutoff": "2560",
+    "cnt_scale_fac": "1",
+    "cv_slope_win": "0.02",
+    "cv_smooth_win": "0.02",
+    "cv_steps": "1000",
+    "edge_pen_x": "0.5",
+    "edge_pen_y": "0.25",
+    "max_cells": "15000",
+    "min_cell_auc": "0.5",
+    "min_cells": "5",
+    "min_cnt": "30",
+    "nbc_tot": "215262",
+    "ncell_raw": "7187",
+    "ncell_thresh": "7187",
+    "problem": "",
+    "thpoint_f01_slope": "4",
+    "thpoint_f01_dy": "-0.044",
+    "thpoint_f01_dx": "0.011",
+    "thpoint_f03_slope": "3.305",
+    "thpoint_f03_dy": "-0.102",
+    "thpoint_f03_dx": "0.031",
+    "thpoint_f10_slope": "1.976",
+    "thpoint_f10_dy": "-0.2",
+    "thpoint_f10_dx": "0.101",
+    "thpoint_frac_cell": "0.722",
+    "thpoint_frac_cnt": "0.708",
+    "thresh_raw": "2559.955",
+    "threshold": "2559.955",
+    "thwin_max": "15319.044",
+    "thwin_min": "162.203",
+    "use_cells": "0",
+    "use_cnt": "0"
+  },
+  "sample_all_stats": {
+    "number_of_cells": "7187",
+    "cell_tscp_cutoff": "2560",
+    "sample_well_count": "24"
+  }
+}

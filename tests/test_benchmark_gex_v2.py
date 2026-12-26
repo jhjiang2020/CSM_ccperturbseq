@@ -1,4 +1,21 @@
 """Cache safety, scientific cohorts and the twelve-policy experiment graph."""
+import unittest
+
+# DESIGN.md section 12 (WP-TOOLS): scripts/benchmark_gex_v2.py and
+# scripts/benchmark_gex_common.py are frozen. They need the Parse split-pipe
+# runtime and the v2 interfaces, run only from
+# output/native_gex_v3_validation_20261224/pre_change_snapshot/, and are not
+# tested against the native v3 tree.
+FROZEN_REASON = (
+    "scripts/benchmark_gex_v2.py and scripts/benchmark_gex_common.py are frozen v2 "
+    "benchmark tools: they run only from "
+    "output/native_gex_v3_validation_20261224/pre_change_snapshot/ (DESIGN.md section 12, WP-TOOLS)"
+)
+# The skip is a class decorator, never a module-level ``raise SkipTest``: a
+# module that raises SkipTest at import aborts a whole dotted-target run
+# (python -m unittest tests.test_a tests.test_b) instead of being reported
+# as skipped.
+
 import importlib.util
 import ast
 from collections import defaultdict
@@ -15,18 +32,36 @@ import types
 import unittest
 from unittest.mock import patch
 
-import numpy as np
-import pandas as pd
-from scipy import io, sparse
-import yaml
+try:  # frozen tools: an import failure must not break test loading
+    import numpy as np
+    import pandas as pd
+    from scipy import io, sparse
+    import yaml
 
-from scripts import benchmark_gex_v2 as bench
-from scripts import benchmark_gex_v2_report as reports
-from scripts.gex_alignment import write_star_parameters
+    from scripts import benchmark_gex_v2 as bench
+    from scripts import benchmark_gex_v2_report as reports
+    from scripts.gex_alignment import write_star_parameters
+except Exception:  # noqa: BLE001  (the class below is skipped regardless)
+    np = pd = io = sparse = yaml = None
+    bench = reports = write_star_parameters = None
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@unittest.skipIf(bench is None, "benchmark_gex_v2 could not be imported")
+class RetiredParseArmTests(unittest.TestCase):
+    """The Parse wrapper was removed in v3: its arm stops with one clear message."""
+
+    def test_parse_arm_stops_with_clear_message(self):
+        self.assertFalse((ROOT / "scripts/splitpipe_gex_wrapper.py").exists())
+        with self.assertRaises(SystemExit) as caught:
+            bench.parse_command(types.SimpleNamespace(), "pre", ROOT)
+        self.assertIn("retired in v3", str(caught.exception))
+        self.assertIn("1e65ba9", str(caught.exception))
+
+
+
+@unittest.skip(FROZEN_REASON)
 class BenchmarkV2Tests(unittest.TestCase):
     def test_code_seal_follows_local_dependencies_and_ignores_other_workflows(self):
         import hashlib

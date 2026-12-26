@@ -11,7 +11,14 @@ import yaml
 
 from scripts.grna_recovery import settings
 from scripts.uger_resources import pipeline
-from test_guide_design import STEP4
+try:
+    from tests.test_guide_design import STEP4
+except ModuleNotFoundError as error:
+    # Discover from tests/ puts the folder itself on sys.path; dotted targets
+    # (python -m unittest tests.test_grna_recovery_launch) need the package name.
+    if error.name not in ("tests", "tests.test_guide_design"):
+        raise
+    from test_guide_design import STEP4
 
 
 class RecoveryLaunchTests(unittest.TestCase):
@@ -79,24 +86,29 @@ class RecoveryLaunchTests(unittest.TestCase):
             root = Path(tmp)
             row = dict(read_id="same-read", bc_wells="01_01_01", grna_name="g1",
                        target_gene="GENE", umi="ACGTACGT")
-            paths = [root / "grna_matches/L1_grna_matches.tsv",
-                     root / "gex_grna_identity/grna_matches/L1_grna_matches.tsv"]
+            paths = [root / "grna_matches/L1_grna_matches.tsv.gz",
+                     root / "gex_grna_identity/grna_matches/L1_grna_matches.tsv.gz"]
             cfg = dict(libraries=[dict(sublibrary_name="L1", sample_name="S1")],
                        guide_assignment=dict(dual_guide_counting_mode=False, min_umi_threshold=1,
                                              multiplet_strategy="all", min_dominance_fraction=0))
             for path in paths:
                 path.parent.mkdir(parents=True)
-                pd.DataFrame([row]).to_csv(path, sep="\t", index=False)
+                pd.DataFrame([row]).to_csv(path, sep="\t", index=False, compression="gzip")
+            # Step 4 takes each barcode's sample from the layout; the test has none.
+            resolvers = {"L1": lambda key: "S1"}
             baseline = STEP4._stream_assignment_product(
-                cfg, str(root), "combined", "gex_grna_identity", False, 0, 2, 1, None, [])
+                cfg, str(root), "combined", "gex_grna_identity", False, 0, 2, 1, None, [],
+                sample_resolvers_by_library=resolvers)
             audit_cfg = copy.deepcopy(cfg)
             audit_cfg["grna_recovery"] = {"mode": "audit"}
             for path in paths:
                 pd.DataFrame([{**row, "recovery_class": "baseline",
                                "recovery_length_state": "not_reassessed",
-                               "recovery_policy_fingerprint": "audit-policy"}]).to_csv(path, sep="\t", index=False)
+                               "recovery_policy_fingerprint": "audit-policy"}]).to_csv(
+                    path, sep="\t", index=False, compression="gzip")
             audited = STEP4._stream_assignment_product(
-                audit_cfg, str(root), "combined", "gex_grna_identity", False, 0, 2, 1, None, [])
+                audit_cfg, str(root), "combined", "gex_grna_identity", False, 0, 2, 1, None, [],
+                sample_resolvers_by_library=resolvers)
             self.assertEqual(baseline["deduped"].read_count.sum(), 2)
             pd.testing.assert_frame_equal(
                 baseline["assignment"], audited["assignment"][baseline["assignment"].columns])

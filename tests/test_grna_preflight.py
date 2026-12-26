@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.grna_preflight import check_ibar_reference, preflight_options
+from contextlib import redirect_stdout
+import io
+
+import yaml
+
+from scripts.grna_preflight import check_ibar_reference, preflight_options, print_preflight, step2_guide_layout
 
 
 class IbarPreflightTest(unittest.TestCase):
@@ -87,6 +92,39 @@ class IbarPreflightTest(unittest.TestCase):
         result = self.check(['G1:AACG'] * 150,
                             [('G1', None), ('G1', 'acgt'), ('G1', 'AACG')])
         self.assertIn('invalid_reference_ibar', self.codes(result))
+
+    def test_guide_layout_record_takes_over_the_rules_it_covers(self):
+        record = {'status': 'ok', 'reason': '', 'overridden': None, 'loss': 0.0, 'remedy': []}
+        path = self.root / 'input.tsv'
+        with open(path, 'w') as handle:
+            handle.write('r1_seq\n' + 'G1:CGTT\n' * 150)
+        extract = lambda value, *args: dict(zip(('grna_seq', 'ibar_seq'), value.split(':')))  # noqa: E731
+        references = [('G1', 'AACG'), ('G1', None)]
+        old = check_ibar_reference(path, references, self.config, extract)
+        self.assertIn('possible_reverse_complement', self.codes(old))
+        new = check_ibar_reference(path, references, self.config, extract, layout_record=record)
+        self.assertNotIn('possible_reverse_complement', self.codes(new))
+        self.assertIn('invalid_reference_ibar', self.codes(new))    # not covered: kept
+        self.assertEqual(new['guide_layout']['status'], 'ok')
+        self.assertEqual(new['counts'], old['counts'])
+        # a record of a check that did not run (Step 1c) leaves every rule in place
+        skipped = check_ibar_reference(path, references, self.config, extract,
+                                       layout_record={'status': 'not_checked'})
+        self.assertIn('possible_reverse_complement', self.codes(skipped))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            print_preflight(dict(new, guide_layout=dict(record, status='error', reason='measured_loss',
+                                                        remedy=['grna_structure:   # measured layout'])), 'C1')
+        self.assertIn('Guide layout [C1] (Step 2 checks A10-A15): error (measured_loss)', output.getvalue())
+
+    def test_step2_guide_layout_reads_the_statistics(self):
+        folder = self.root / 'grna_barcodes'
+        folder.mkdir()
+        self.assertIsNone(step2_guide_layout(self.root, 'C1'))
+        (folder / 'all_extraction_stats.yaml').write_text(yaml.safe_dump(
+            {'C1': {'layout_detection': {'guide_layout': {'status': 'warn'}}}}))
+        self.assertEqual(step2_guide_layout(self.root, 'C1'), {'status': 'warn'})
+        self.assertIsNone(step2_guide_layout(self.root, 'C2'))
 
     def test_options_preserve_old_configs_and_validate_new_values(self):
         self.assertEqual(preflight_options({}), (True, 10000))

@@ -20,6 +20,16 @@ Guide matching follows the single-cell pipeline (03_match_grna_ibar.py) exactly:
   2. Fuzzy gRNA via NeighborhoodMatcher
   3. Fuzzy iBAR (global + within-guide)
   4. Decoupling detection
+The iBAR rule is Step 3's current rule by default: an observed iBAR that is an
+exact match to any designed iBAR is never corrected to another one (a foreign
+exact iBAR is a decoupled read), and for a spacer carried by two guide names
+an exact iBAR owned by one of them decides the name. The spacer matcher holds
+one entry per (guide name, spacer), as Step 3 does, and a spacer shared by
+several names is resolved by Step 3's own `_resolve_shared_grna`
+(`resolve_guide_unit`), so the candidates are distinct names however many
+iBAR rows each has. `grna_matching.compat: v2_1` restores Step 3's v2.1 rules
+(within-guide iBAR override, first spacer of each name only) for comparison
+(B2C section 4.2).
 
 Usage (from notebook):
   import scripts.qc_q1_guideseq as q1
@@ -617,21 +627,33 @@ def extract_from_construct(merged_seq, cfg):
 # Guide Matching (follows Step 3 pipeline)
 # ============================================================================
 
-def build_matchers(ref_df, max_lev_dist=3, max_lev_dist_ibar=3):
+def build_matchers(ref_df, max_lev_dist=3, max_lev_dist_ibar=3, compat=None):
     """Build matchers and lookups from reference, matching step 3 logic.
 
     Args:
         ref_df: reference DataFrame
         max_lev_dist: max Levenshtein distance for gRNA
         max_lev_dist_ibar: max Levenshtein distance for iBAR
+        compat: `grna_matching.compat` (None for the current Step 3 rules,
+            'v2_1' for the v2.1 iBAR override)
 
     Returns:
         dict with matchers and lookups
     """
-    # gRNA matcher
+    if compat not in (None, 'v2_1'):
+        raise ValueError(
+            f"config key grna_matching.compat must be absent or v2_1, got {compat!r}")
+    # gRNA matcher: one entry per (name, spacer), as Step 3 holds it, so a
+    # spacer carried by one name is a unique match however many iBAR rows the
+    # name has. grna_matching.compat: v2_1 keeps Step 3's v2.1 rule, which held
+    # only the first spacer of each name.
+    if compat:
+        grna_dedup = ref_df.drop_duplicates('grna_name')
+    else:
+        grna_dedup = ref_df.drop_duplicates(['grna_name', 'grna_seq'])
     grna_matcher = NeighborhoodMatcher(
-        ref_df['grna_seq'].tolist(),
-        ref_df['grna_name'].tolist(),
+        grna_dedup['grna_seq'].tolist(),
+        grna_dedup['grna_name'].tolist(),
         max_dist=max_lev_dist
     )
 
@@ -706,6 +728,9 @@ def build_matchers(ref_df, max_lev_dist=3, max_lev_dist_ibar=3):
         'shared_grna_seqs': shared_grna_seqs,
         'grna_seq_to_pos_name': grna_seq_to_pos_name,
         'pairid_to_guides': pairid_to_guides,
+        # None selects the v2.1 within-guide iBAR override (compat v2_1).
+        'designed_ibars': None if compat else frozenset(ref_df['ibar_seq'].astype(str)),
+        'grna_matching_compat': compat,
     }
 
 
@@ -766,84 +791,94 @@ def _resolve_grna_name_for_pos(grna_seq, stem_name, grna_matcher,
 
 
 # ============================================================================
-# Stage 3 Helper — iBAR correction + ambiguous-guide resolution
+# Stage 3 Helper — one guide unit, by Step 3's rules
 # ============================================================================
 
-def _correct_ibar_and_classify(grna_name, grna_candidates, ibar_seq,
-                                grna_to_ibars, grna_ibar_to_pairid,
-                                max_lev_ibar):
-    """Correct iBAR and resolve pair_id.
+def _variant_for_step3(variant_str):
+    """Extraction variant field ('1', '2', other) as Step 3 writes it."""
+    if variant_str in ('1', '2', 1, 2):
+        return int(variant_str)
+    return 'AMBIGUOUS'
 
-    Path A (resolved grna_name): within-guide iBAR correction.
-    Path B (ambiguous grna_name): joint gRNA-iBAR resolution across candidates.
 
-    Returns:
-        dict with: grna_name_final, ibar_corrected, pair_id, status
-        status: "correct" | "grna_only" | "no_match" | "ambiguous"
+def resolve_guide_unit(grna_seq, variant_str, ibar_seq, matchers, counts,
+                       grna_match=None):
+    """Resolve one extracted guide unit (spacer, stem variant, iBAR).
+
+    The name is decided exactly as Step 3 decides it: the exact (spacer, iBAR)
+    lookup, then the spacer matcher, then for a spacer shared by several
+    names Step 3's own `_resolve_shared_grna` (the exact-designed-iBAR owner
+    rule by default, the v2.1 within-guide rule under
+    `grna_matching.compat: v2_1`, then the stem variant). Candidates are
+    distinct guide names; a name with several iBAR rows is one candidate.
+
+    Returns (pair_id, status, resolved_name); status is 'ok', 'grna_deletion',
+    'ambiguous' or 'decoupled'.
     """
-    result = {
-        'grna_name_final': grna_name,
-        'ibar_corrected': None,
-        'pair_id': None,
-        'status': 'no_match',
-    }
+    designed_ibars = matchers.get('designed_ibars')
+    grna_to_ibars = matchers['grna_to_ibars']
+    max_lev_ibar = matchers['max_lev_ibar']
 
+    if grna_seq == NOT_FOUND:
+        return None, 'grna_deletion', None
+
+    # Step 0: exact combined lookup
+    if ibar_seq != NOT_FOUND:
+        hit = matchers.get('combined_lookup', {}).get((grna_seq, ibar_seq))
+        if hit is not None:
+            counts['exact_combined'] += 1
+            return hit[2], 'ok', hit[0]
+
+    # Step 1: spacer match
+    if grna_match is None:
+        grna_match = matchers['grna_matcher'].match(grna_seq)
+    grna_name, _grna_dist, _grna_unique = grna_match
     if grna_name is None:
-        return result
+        return None, 'grna_deletion', None
+    candidates = list(dict.fromkeys(grna_name if isinstance(grna_name, list) else [grna_name]))
 
-    if ibar_seq == NOT_FOUND:
-        result['status'] = 'grna_only'
-        return result
+    exact_designed = (designed_ibars is not None and ibar_seq != NOT_FOUND
+                      and ibar_seq in designed_ibars)
 
-    # Path B: ambiguous grna_name → joint gRNA-iBAR resolution
-    if grna_name == AMBIGUOUS:
-        if not grna_candidates:
-            return result
-
-        best_name = None
-        best_ibar = None
-        best_dist = max_lev_ibar + 1
-        best_pairid = None
-        n_best = 0
-
-        for cand_name in grna_candidates:
-            guide_ibars = grna_to_ibars.get(cand_name, [])
-            matched_ibar, dist = _match_ibar_within_guide(
-                ibar_seq, guide_ibars, max_lev_ibar)
-            if matched_ibar is not None:
-                if dist < best_dist:
-                    best_dist = dist
-                    best_name = cand_name
-                    best_ibar = matched_ibar
-                    best_pairid = grna_ibar_to_pairid.get(
-                        (cand_name, matched_ibar))
-                    n_best = 1
-                elif dist == best_dist:
-                    n_best += 1
-
-        if best_name is not None and n_best == 1:
-            result['grna_name_final'] = best_name
-            result['ibar_corrected'] = best_ibar
-            result['pair_id'] = best_pairid
-            result['status'] = 'correct' if best_pairid else 'grna_only'
-        else:
-            result['status'] = 'ambiguous'
-        return result
-
-    # Path A: resolved grna_name → within-guide iBAR correction
-    guide_ibars = grna_to_ibars.get(grna_name, [])
-    matched_ibar, ibar_dist = _match_ibar_within_guide(
-        ibar_seq, guide_ibars, max_lev_ibar)
-
-    if matched_ibar is not None:
-        result['ibar_corrected'] = matched_ibar
-        pair_id = grna_ibar_to_pairid.get((grna_name, matched_ibar))
-        result['pair_id'] = pair_id
-        result['status'] = 'correct' if pair_id else 'grna_only'
+    # Step 2: a spacer shared by several names (Step 3 _resolve_shared_grna)
+    if len(candidates) == 1:
+        resolved_name = candidates[0]
     else:
-        result['status'] = 'grna_only'
+        counts['shared_grna_hit'] += 1
+        variant = _variant_for_step3(variant_str)
+        if ibar_seq == NOT_FOUND:
+            resolved_name = _step3._resolve_by_variant(
+                candidates, variant, matchers['grna_to_position'])
+            resolution = 'variant' if resolved_name is not None else 'unresolved'
+        else:
+            resolved_name, resolution, _ibar, _dist = _step3._resolve_shared_grna(
+                candidates, ibar_seq, variant, grna_to_ibars,
+                matchers['grna_to_position'], max_lev_ibar,
+                designed_ibars=designed_ibars)
+        if resolved_name is None:
+            counts['shared_grna_unresolved'] += 1
+            if variant == 'AMBIGUOUS':
+                counts['shared_grna_ambig_stem'] += 1
+            return None, 'ambiguous', None
+        counts[{'ibar_exact': 'shared_grna_ibar_exact_resolved',
+                'ibar': 'shared_grna_ibar_resolved',
+                'variant': 'shared_grna_stem_resolved'}[resolution]] += 1
 
-    return result
+    # Step 3: iBAR verification and pair_id. An exact designed iBAR is kept as
+    # it is (current Step 3 rule), so a foreign one is a decoupled unit.
+    if ibar_seq == NOT_FOUND:
+        return None, 'decoupled', resolved_name
+    guide_ibars = grna_to_ibars.get(resolved_name, [])
+    if exact_designed:
+        ibar_match = ibar_seq if ibar_seq in guide_ibars else None
+    else:
+        ibar_match, _dist = _match_ibar_within_guide(ibar_seq, guide_ibars, max_lev_ibar)
+    if ibar_match is None:
+        return None, 'decoupled', resolved_name
+    pid = matchers['grna_ibar_to_pairid'].get((resolved_name, ibar_match))
+    if pid is not None:
+        return pid, 'ok', resolved_name
+    return None, 'decoupled', resolved_name
 
 
 # ============================================================================
@@ -1305,6 +1340,8 @@ def match_and_compute_from_tsv(tsv_path, ref_df, matchers, verbose=True):
     max_lev_ibar = matchers['max_lev_ibar']
     combined_lookup = matchers.get('combined_lookup', {})
     shared_grna_seqs = matchers.get('shared_grna_seqs', set())
+    # None: the v2.1 iBAR override (grna_matching.compat: v2_1).
+    designed_ibars = matchers.get('designed_ibars')
 
     import pandas as pd
     from collections import Counter
@@ -1365,102 +1402,11 @@ def match_and_compute_from_tsv(tsv_path, ref_df, matchers, verbose=True):
         grna_cache[seq] = grna_matcher.match(seq)
 
     def _resolve_guide_unit(grna_seq, variant_str, ibar_seq, expected_pos):
-        """Resolve a guide unit to a pair_id.
-
-        Follows Step 3 single-cell pipeline logic:
-          Step 0: Exact combined (grna_seq, ibar_seq) lookup
-          Step 1: Fuzzy gRNA match via NeighborhoodMatcher
-          Step 2: For shared gRNAs, iBAR-based disambiguation
-                  (closest unique-best per candidate, via _match_ibar_within_guide)
-          Step 3: Fall back to stem variant (skipped if AMBIGUOUS)
-          Step 4: iBAR verification & pair_id resolution
-
-        variant_str: '1', '2', or 'AMBIGUOUS' (from extraction variant field)
-        """
-        if grna_seq == NOT_FOUND:
-            return None, 'grna_deletion'
-
-        # --- Step 0: Exact combined lookup ---
-        if ibar_seq != NOT_FOUND:
-            combined_key = (grna_seq, ibar_seq)
-            if combined_key in combined_lookup:
-                grna_name, target_gene, pair_id, target_combo = combined_lookup[combined_key]
-                counts['exact_combined'] += 1
-                return pair_id, 'ok'
-
-        # --- Step 1: Fuzzy gRNA match ---
-        grna_name, grna_dist, grna_unique = grna_cache[grna_seq]
-        if grna_name is None:
-            return None, 'grna_deletion'
-
-        resolved_name = None
-        candidates = grna_name if isinstance(grna_name, list) else [grna_name]
-        is_shared = not grna_unique and len(candidates) > 1
-
-        # Track shared gRNA hits
-        if is_shared:
-            counts['shared_grna_hit'] += 1
-
-        # Map variant to stem identity
-        try:
-            variant_pos = int(variant_str)
-        except (ValueError, TypeError):
-            variant_pos = None
-
-        # Unique gRNA → resolved immediately
-        if grna_unique:
-            resolved_name = candidates[0]
-
-        # --- Step 2: iBAR-based disambiguation (shared gRNAs) ---
-        if is_shared and ibar_seq != NOT_FOUND:
-            ibar_matches = []
-            for cand in candidates:
-                guide_ibars = grna_to_ibars.get(cand, [])
-                ibar_match, ibar_dist = _match_ibar_within_guide(
-                    ibar_seq, guide_ibars, max_lev_ibar
-                )
-                if ibar_match is not None:
-                    ibar_matches.append((cand, ibar_match, ibar_dist))
-
-            if len(ibar_matches) == 1:
-                resolved_name = ibar_matches[0][0]
-                counts['shared_grna_ibar_resolved'] += 1
-            elif len(ibar_matches) > 1:
-                counts['shared_grna_ambig_ibar'] += 1
-            else:
-                counts['shared_grna_no_ibar_match'] += 1
-
-        # --- Step 3: Fall back to stem variant (only if unambiguous) ---
-        if resolved_name is None and is_shared and variant_str != 'AMBIGUOUS':
-            if variant_pos in (1, 2):
-                if grna_seq in grna_seq_to_pos_name:
-                    pos_map = grna_seq_to_pos_name[grna_seq]
-                    if variant_pos in pos_map:
-                        resolved_name = pos_map[variant_pos]
-                        counts['shared_grna_stem_resolved'] += 1
-
-        if resolved_name is None and is_shared and variant_str == 'AMBIGUOUS':
-            counts['shared_grna_ambig_stem'] += 1
-
-        if resolved_name is None:
-            return None, 'ambiguous'
-
-        # --- Step 4: iBAR verification & pair_id resolution ---
-        if ibar_seq == NOT_FOUND:
-            return None, 'decoupled'
-
-        # Use _match_ibar_within_guide for closest unique-best match
-        guide_ibars = grna_to_ibars.get(resolved_name, [])
-        ibar_match, ibar_dist = _match_ibar_within_guide(
-            ibar_seq, guide_ibars, max_lev_ibar
-        )
-        if ibar_match is None:
-            return None, 'decoupled'
-
-        pid = grna_ibar_to_pairid.get((resolved_name, ibar_match))
-        if pid is not None:
-            return pid, 'ok'
-        return None, 'decoupled'
+        """(pair_id, status) of one guide unit; see resolve_guide_unit."""
+        match = grna_cache.get(grna_seq) if grna_seq != NOT_FOUND else None
+        pid, status, _name = resolve_guide_unit(
+            grna_seq, variant_str, ibar_seq, matchers, counts, grna_match=match)
+        return pid, status
 
     counts = Counter()
     pos1_pairs, pos2_pairs = [], []
@@ -1540,14 +1486,15 @@ def match_and_compute_from_tsv(tsv_path, ref_df, matchers, verbose=True):
         n_shared = counts.get('shared_grna_hit', 0)
         if n_shared > 0:
             n_exact = counts.get('exact_combined', 0)
+            n_ibar_exact = counts.get('shared_grna_ibar_exact_resolved', 0)
             n_ibar = counts.get('shared_grna_ibar_resolved', 0)
             n_stem = counts.get('shared_grna_stem_resolved', 0)
-            n_ambig_ibar = counts.get('shared_grna_ambig_ibar', 0)
+            n_unresolved = counts.get('shared_grna_unresolved', 0)
             n_ambig_stem = counts.get('shared_grna_ambig_stem', 0)
-            n_no_ibar = counts.get('shared_grna_no_ibar_match', 0)
             print(f"      --- Shared gRNA resolution (N={n_shared:,}) ---")
-            print(f"      exact_combined: {n_exact:,}  ibar_resolved: {n_ibar:,}  stem_resolved: {n_stem:,}")
-            print(f"      ambig_ibar: {n_ambig_ibar:,}  ambig_stem: {n_ambig_stem:,}  no_ibar_match: {n_no_ibar:,}")
+            print(f"      exact_combined: {n_exact:,}  ibar_exact_resolved: {n_ibar_exact:,}  "
+                  f"ibar_resolved: {n_ibar:,}  stem_resolved: {n_stem:,}")
+            print(f"      unresolved: {n_unresolved:,}  (stem ambiguous: {n_ambig_stem:,})")
 
     return {'rates': rates, 'stem_report': stem_report, 'counts': dict(counts),
             'pos1_pairs': pos1_pairs, 'pos2_pairs': pos2_pairs,
@@ -1788,7 +1735,8 @@ def get_combo_frequencies(match_results, ref_df):
 
 def run_guideseq_qc(fastq_pairs, ref_df, guideseq_cfg, out_dir,
                     max_lev_dist=3, max_lev_dist_ibar=3,
-                    max_reads=0, n_workers=1, verbose=True):
+                    max_reads=0, n_workers=1, verbose=True,
+                    grna_matching_compat=None):
     """Run guide-seq QC analysis: extraction → matching → rates.
 
     Stage 1: Extract elements from each library, write TSV + FASTA files.
@@ -1804,6 +1752,8 @@ def run_guideseq_qc(fastq_pairs, ref_df, guideseq_cfg, out_dir,
         max_reads: max reads per library (0 = all)
         n_workers: number of parallel workers for extraction
         verbose: print details
+        grna_matching_compat: `grna_matching.compat` (None: current Step 3
+            matcher rules; 'v2_1': the v2.1 iBAR override)
 
     Returns:
         dict with per_lib_rates, merged_rates
@@ -1816,6 +1766,11 @@ def run_guideseq_qc(fastq_pairs, ref_df, guideseq_cfg, out_dir,
         from guide_design_qc import run_guideseq
     design_config = {'guide_design': guideseq_cfg.get('guide_design', {}), 'grna_structure': guideseq_cfg}
     if enabled(design_config):
+        if grna_matching_compat is not None:
+            raise ValueError(
+                f"config key grna_matching.compat is {grna_matching_compat} while a guide "
+                "design is enabled; the v2.1 matcher rules do not apply to design-aware "
+                "matching")
         return run_guideseq(fastq_pairs, ref_df, guideseq_cfg, out_dir, find_anchor, _read_fastq_pairs,
                             max_lev_dist, max_lev_dist_ibar, max_reads, matcher_factory=NeighborhoodMatcher)
     os.makedirs(out_dir, exist_ok=True)
@@ -1825,10 +1780,12 @@ def run_guideseq_qc(fastq_pairs, ref_df, guideseq_cfg, out_dir,
     print(f"{'='*60}")
     print(f"  Libraries: {len(fastq_pairs)}")
     print(f"  Matching: max_lev_dist={max_lev_dist}, max_lev_dist_ibar={max_lev_dist_ibar}")
+    print(f"  Matcher rules: {'v2.1 (grna_matching.compat: v2_1)' if grna_matching_compat else 'current (exact designed iBAR kept)'}")
 
     # Build matchers once (shared across libraries)
     print(f"  Building matchers...")
-    matchers = build_matchers(ref_df, max_lev_dist, max_lev_dist_ibar)
+    matchers = build_matchers(ref_df, max_lev_dist, max_lev_dist_ibar,
+                              compat=grna_matching_compat)
 
     per_lib_extraction = []
     per_lib_rates = []
@@ -2010,12 +1967,14 @@ if __name__ == '__main__':
     # Processing params
     qc_proc = cfg.get('qc_processing', {})
 
+    from scripts.pipeline_config import guide_options
     results = run_guideseq_qc(
         fastq_pairs, ref_df, guideseq_cfg, out_dir,
         max_lev_dist=cfg.get('grna_matching', {}).get('max_lev_dist', 3),
         max_lev_dist_ibar=cfg.get('grna_matching', {}).get('max_lev_dist_ibar', 3),
         max_reads=qc_proc.get('max_reads', 0),
         n_workers=args.n_workers,
+        grna_matching_compat=guide_options(cfg)['grna_matching_compat'],
     )
 
     # Print summary

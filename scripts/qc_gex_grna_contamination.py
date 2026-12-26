@@ -51,6 +51,7 @@ import random
 import sys
 import time
 from collections import Counter, defaultdict
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
@@ -805,7 +806,14 @@ class BarcodeCall:
 
 
 class PilotBarcodeCorrector:
-    """Reproduce v3 split-pipe barcode correction from retained barcode data."""
+    """Historical re-implementation of the Parse 1.6.4 barcode correction.
+
+    Kept only for the audit modules that still construct it from a
+    ``barcode_data.csv`` table (``barcode_rejection_qc.py``,
+    ``barcode_crossover_audit.py``). Every decoder this module builds itself
+    comes from `make_barcode_corrector`, which uses the shared native decoder
+    (``scripts/barcode_decoder.py``) exactly as Step 1a does.
+    """
 
     def __init__(
         self,
@@ -947,6 +955,126 @@ class PilotBarcodeCorrector:
             barcode_indices="_".join(barcode_indices),
             umi=umi,
             max_distance=max(distances),
+        )
+
+
+def _shared_module(name: str):
+    """Import a shared pipeline module (DESIGN.md section 14, item 10).
+
+    ``scripts.<name>`` first; the bare sibling name only when the package
+    itself is not importable (direct execution from ``scripts/``).
+    """
+    try:
+        return importlib.import_module(f"scripts.{name}")
+    except ModuleNotFoundError as error:
+        if error.name not in ("scripts", f"scripts.{name}"):
+            raise
+        return importlib.import_module(name)
+
+
+_ACCEPTED_DECODES = ("exact", "corrected")
+
+
+class NativeBarcodeCorrector:
+    """QC view of the shared native barcode decoder.
+
+    Every read goes through `barcode_decoder.BarcodeReadDecoder.decode_read`
+    with the layout, decoder profile and calibration of the library (the
+    shared read path of DESIGN.md section 14, item 12), so a QC call is the
+    Step 1a call. `call` returns a `BarcodeCall`: the cell key is the
+    zero-padded ``w1_w2_w3`` of the layout and ``barcode_indices`` the
+    effective Round-1/2/3 ``bci`` values, the two fields Step 1a writes into
+    its barcode evidence.
+    """
+
+    def __init__(self, layout, decoder, profile, calibration, *, calibration_source: str):
+        barcode_decoder = _shared_module("barcode_decoder")
+        self.layout = layout
+        self.profile = profile
+        self.calibration = calibration
+        self.calibration_source = str(calibration_source)
+        self.max_mismatches = int(profile.max_distance)
+        self._reader = barcode_decoder.BarcodeReadDecoder(layout, decoder, profile)
+        self._needs_qualities = bool(
+            getattr(decoder, "needs_qualities", profile.mode == "quality")
+        )
+        self._min_cdna = int(profile.min_cdna_length)
+        self._fields = {
+            rnd: {
+                sequence: (str(row.windzp), str(int(row.bci)))
+                for sequence, row in layout.rounds[rnd].by_sequence.items()
+            }
+            for rnd in (1, 2, 3)
+        }
+
+    @property
+    def perfect_combination_counts(self):
+        """Perfect-triple counts of the calibration sample."""
+        return self.calibration.counts
+
+    @property
+    def perfect_count_threshold(self) -> int:
+        """A corrected triple needs a calibration count above this value."""
+        return int(self.calibration.threshold)
+
+    def summary(self) -> dict:
+        """The ``barcode_correction`` block of the benchmark summaries."""
+        return {
+            "perfect_combination_sample_count": int(
+                sum(self.calibration.counts.values())
+            ),
+            "perfect_combination_count_threshold": self.perfect_count_threshold,
+            "maximum_barcode_mismatches": self.max_mismatches,
+            "decoder": f"barcode_decoder {self.profile.mode}",
+        }
+
+    def index_summary(self) -> dict:
+        """Per round, the decoding-whitelist size and the distance searched."""
+        return {
+            str(rnd): {
+                "whitelist_barcodes": len(self._fields[rnd]),
+                "max_distance": self.max_mismatches,
+            }
+            for rnd in (1, 2, 3)
+        }
+
+    def call(self, sequence: str, cdna_length: Optional[int] = None,
+             quality: Optional[str] = None) -> BarcodeCall:
+        """Decode one barcode read.
+
+        ``cdna_length`` is the length of the cDNA read of the pair; without
+        it the cDNA length gate is not applied. ``quality`` (the barcode-read
+        quality string) is needed only by the quality-aware decoder mode.
+        """
+        if self._needs_qualities and quality is None:
+            raise ValueError(
+                "barcode_decoding.gex.mode is 'quality', but this QC path has no "
+                "barcode-read qualities; run the QC with barcode_decoding.gex.mode: parity"
+            )
+        result = self._reader.decode_read(
+            self._min_cdna if cdna_length is None else int(cdna_length),
+            sequence,
+            quality,
+        )
+        umi = result.umi or ""
+        decision = result.decision
+        if result.status not in _ACCEPTED_DECODES:
+            distance = -1
+            if decision is not None and all(
+                value is not None for value in decision.distances
+            ):
+                distance = int(max(decision.distances))
+            return BarcodeCall(False, umi=umi, max_distance=distance)
+        parts = [
+            self._fields[rnd][barcode]
+            for rnd, barcode in zip((1, 2, 3), decision.sequences)
+        ]
+        return BarcodeCall(
+            True,
+            cell="_".join(part[0] for part in parts),
+            barcode_indices="_".join(part[1] for part in parts),
+            umi=umi,
+            max_distance=int(max(decision.distances)),
         )
 
 
@@ -1820,55 +1948,39 @@ def make_model(cfg: dict, config_path: str) -> GuideModel:
     return GuideModel(ref_df, cfg["grna_structure"], qc["full_length_truth"])
 
 
-def _fit_perfect_counts_fast(
-    corrector: PilotBarcodeCorrector,
-    r2_paths,
-    sample_start: int,
-    sample_end: int,
-) -> None:
-    """Fit the split-pipe barcode threshold using the binary sequence parser."""
+# Keys of the retired Parse-model corrector. The window, the threshold rule
+# and the read structure now come from the run's barcode layout and decoder
+# profile (barcode_decoding.gex), so these keys are no longer read.
+RETIRED_MOLECULE_BARCODE_KEYS = (
+    "amplicon_sequence",
+    "barcode_sample_start",
+    "barcode_sample_end",
+    "perfect_barcode_cell_fraction",
+)
+_WARNED_RETIRED_BARCODE_KEYS = False
 
-    if sample_start < 0 or sample_end <= sample_start:
-        raise ValueError(
-            "barcode calibration interval must satisfy 0 <= start < end"
+
+def step1a_process_dir(cfg: dict, config_path: str, library_name: str) -> str:
+    """The GEX Step 1a ``process`` directory of one library.
+
+    ``gex_grna_contamination_qc.molecule_estimation.process_dir_template``
+    (default ``{output_dir}/gex_{library}/process``). The older
+    ``barcode_data_template`` is still accepted: its directory is used.
+    """
+    molecule_cfg = (cfg.get("gex_grna_contamination_qc") or {}).get(
+        "molecule_estimation"
+    ) or {}
+    fields = {"output_dir": cfg["paths"]["output_dir"], "library": library_name}
+    template = molecule_cfg.get("process_dir_template")
+    if template:
+        rendered = str(template).format(**fields)
+    elif molecule_cfg.get("barcode_data_template"):
+        rendered = os.path.dirname(
+            str(molecule_cfg["barcode_data_template"]).format(**fields)
         )
-    counts = Counter()
-    logical_index = 0
-    for r2_path in normalize_fastq_paths(r2_paths):
-        if logical_index >= sample_end:
-            break
-        with _open_fastq_binary(r2_path) as handle:
-            record_number = 0
-            while logical_index < sample_end:
-                record_number += 1
-                record = _read_fastq_record_binary(handle, r2_path, record_number)
-                if record is None:
-                    break
-                if logical_index >= sample_start:
-                    sequence = record[1].decode("ascii")
-                    umi, bc1, bc2, bc3 = corrector.raw_parts(sequence)
-                    if (
-                        umi
-                        and bc1 in corrector.sequences_by_round[1]
-                        and bc2 in corrector.sequences_by_round[2]
-                        and bc3 in corrector.sequences_by_round[3]
-                    ):
-                        counts[(bc1, bc2, bc3)] += 1
-                logical_index += 1
-    corrector.perfect_combination_counts = counts
-    if counts:
-        ordered = sorted(counts.values(), reverse=True)
-        total = sum(ordered)
-        cumulative = 0
-        threshold = ordered[-1]
-        best_delta = float("inf")
-        for value in ordered:
-            cumulative += value
-            delta = abs(cumulative / total - corrector.perfect_cell_fraction)
-            if delta < best_delta:
-                best_delta = delta
-                threshold = value
-        corrector.perfect_count_threshold = max(5, int(threshold))
+    else:
+        rendered = "{output_dir}/gex_{library}/process".format(**fields)
+    return resolve_path(rendered, config_path)
 
 
 def make_barcode_corrector(
@@ -1876,41 +1988,103 @@ def make_barcode_corrector(
     config_path: str,
     library_name: str,
     r2_paths,
-) -> PilotBarcodeCorrector:
-    molecule_cfg = cfg["gex_grna_contamination_qc"]["molecule_estimation"]
-    template = molecule_cfg.get(
-        "barcode_data_template",
-        "{output_dir}/gex_{library}/process/barcode_data.csv",
-    )
-    barcode_path = template.format(
-        output_dir=cfg["paths"]["output_dir"], library=library_name
-    )
-    barcode_path = resolve_path(barcode_path, config_path)
-    if not os.path.exists(barcode_path):
-        raise FileNotFoundError(
-            f"Molecule estimation requires split-pipe barcode data: {barcode_path}"
+    *,
+    max_distance: Optional[int] = None,
+    narrow_from_config: bool = True,
+) -> NativeBarcodeCorrector:
+    """The shared native decoder of one library, as Step 1a built it.
+
+    The layout comes from the library's Step 1a ``process`` directory
+    (`barcode_layout.layout_from_run_definition`, native or Parse-made). A
+    native directory also supplies the decoder profile Step 1a used and its
+    calibration (``barcode_calibration.tsv.gz``). For a Parse-made directory
+    the profile is ``barcode_decoding.gex`` of the config and the calibration
+    sample is read from the barcode FASTQs (``r2_paths``) by
+    `barcode_decoder.read_calibration_sample`. ``max_distance`` (or, when
+    ``narrow_from_config``,
+    ``gex_grna_contamination_qc.molecule_estimation.barcode_max_mismatches``)
+    narrows the search distance for a QC that wants a stricter decoder; it
+    never widens it beyond the distance Step 1a decoded with. A config value
+    larger than that distance is an error; a smaller ``max_distance`` argument
+    is applied, a larger one is ignored. The Step 1a evidence check builds its
+    decoder with ``narrow_from_config=False``, so it decodes as Step 1a did.
+    """
+    global _WARNED_RETIRED_BARCODE_KEYS
+    barcode_layout = _shared_module("barcode_layout")
+    barcode_decoder = _shared_module("barcode_decoder")
+    pipeline_config = _shared_module("pipeline_config")
+    molecule_cfg = (cfg.get("gex_grna_contamination_qc") or {}).get(
+        "molecule_estimation"
+    ) or {}
+    retired = [key for key in RETIRED_MOLECULE_BARCODE_KEYS if key in molecule_cfg]
+    if retired and not _WARNED_RETIRED_BARCODE_KEYS:
+        _WARNED_RETIRED_BARCODE_KEYS = True
+        print(
+            "  WARNING: gex_grna_contamination_qc.molecule_estimation."
+            + ", ".join(retired)
+            + " no longer apply: the QC decodes with the run's barcode layout and "
+            "the barcode_decoding.gex profile (calibration window included)"
         )
-    barcode_df = pd.read_csv(barcode_path, comment="#")
-    corrector = PilotBarcodeCorrector(
-        barcode_df,
-        str(
-            molecule_cfg.get(
-                "amplicon_sequence",
-                "NNNNNNNNNN33333333ATGAGGGGTCAG22222222TCCAACCACCTC11111111",
+    process_dir = step1a_process_dir(cfg, config_path, library_name)
+    if not os.path.isdir(process_dir):
+        raise FileNotFoundError(
+            f"Molecule estimation needs the GEX Step 1a process directory of "
+            f"{library_name}: {process_dir} does not exist (set "
+            "gex_grna_contamination_qc.molecule_estimation.process_dir_template)"
+        )
+    layout = barcode_layout.layout_from_run_definition(process_dir, cfg)
+    native = barcode_layout.process_vintage(process_dir) == "native"
+    if native:
+        recorded = dict(
+            barcode_layout.read_run_definition(process_dir)["decoder"]["profile"]
+        )
+        recorded["e_chem"] = tuple(recorded["e_chem"])
+        profile = pipeline_config.DecoderProfile(**recorded)
+    else:
+        profile = pipeline_config.decoder_profile(cfg, "gex")
+    step1a_distance = int(profile.max_distance)
+    profile_source = (
+        f"the decoder profile recorded in {process_dir}/run_definition.json"
+        if native else "barcode_decoding.gex.max_distance"
+    )
+    if max_distance is not None:
+        if isinstance(max_distance, bool) or max_distance not in (0, 1, 2):
+            raise ValueError(
+                f"make_barcode_corrector: max_distance must be 0, 1 or 2; got {max_distance!r}"
             )
-        ),
-        max_mismatches=int(molecule_cfg.get("barcode_max_mismatches", 2)),
-        perfect_cell_fraction=float(
-            molecule_cfg.get("perfect_barcode_cell_fraction", 0.92)
-        ),
+    elif narrow_from_config:
+        configured = molecule_cfg.get("barcode_max_mismatches")
+        if configured is not None:
+            if isinstance(configured, bool) or configured not in (0, 1, 2):
+                raise ValueError(
+                    "config key gex_grna_contamination_qc.molecule_estimation."
+                    f"barcode_max_mismatches must be 0, 1 or 2; got {configured!r}"
+                )
+            if int(configured) > step1a_distance:
+                raise ValueError(
+                    "config key gex_grna_contamination_qc.molecule_estimation."
+                    f"barcode_max_mismatches is {configured}, larger than the distance "
+                    f"Step 1a decoded {library_name} with ({step1a_distance}, from "
+                    f"{profile_source}); it may only narrow the search. Lower it or "
+                    "remove it"
+                )
+            max_distance = configured
+    if max_distance is not None and int(max_distance) < step1a_distance:
+        profile = dataclasses.replace(profile, max_distance=int(max_distance))
+    calibration_path = os.path.join(process_dir, "barcode_calibration.tsv.gz")
+    if native and os.path.exists(calibration_path):
+        calibration = barcode_decoder.read_calibration(calibration_path)
+        source = calibration_path
+    else:
+        sample = barcode_decoder.read_calibration_sample(
+            [str(path) for path in normalize_fastq_paths(r2_paths)], layout, profile
+        )
+        calibration = barcode_decoder.calibrate(sample, layout, profile)
+        source = sample.source
+    decoder = barcode_decoder.make_decoder(layout, calibration, profile)
+    return NativeBarcodeCorrector(
+        layout, decoder, profile, calibration, calibration_source=source
     )
-    _fit_perfect_counts_fast(
-        corrector,
-        r2_paths,
-        int(molecule_cfg.get("barcode_sample_start", 3_000_000)),
-        int(molecule_cfg.get("barcode_sample_end", 4_000_000)),
-    )
-    return corrector
 
 
 def initialize_base_composition(max_length: int):
@@ -2085,7 +2259,7 @@ def benchmark_library(
                 "molecule_estimation/alignment_benchmark requires "
                 "raw_benchmark.sample_fraction=1.0"
             )
-        print(f"  {library_name}: fitting split-pipe barcode correction sample")
+        print(f"  {library_name}: calibrating the shared native barcode decoder")
         barcode_corrector = make_barcode_corrector(
             cfg,
             config_path,
@@ -2445,7 +2619,9 @@ def benchmark_library(
                 full = model.classify_full(r1.sequence)
                 short = model.short_features(r1.sequence, read_length, short_cfg)
                 barcode_call = (
-                    barcode_corrector.call(r2.sequence)
+                    barcode_corrector.call(
+                        r2.sequence, len(r1.sequence), r2.quality
+                    )
                     if barcode_corrector is not None
                     else None
                 )
@@ -3021,15 +3197,7 @@ def benchmark_library(
         "edlib_available": HAS_EDLIB,
     }
     if barcode_corrector is not None:
-        summary["barcode_correction"] = {
-            "perfect_combination_sample_count": int(
-                sum(barcode_corrector.perfect_combination_counts.values())
-            ),
-            "perfect_combination_count_threshold": int(
-                barcode_corrector.perfect_count_threshold
-            ),
-            "maximum_barcode_mismatches": barcode_corrector.max_mismatches,
-        }
+        summary["barcode_correction"] = barcode_corrector.summary()
     summary_path = os.path.join(library_dir, "benchmark_summary.yaml")
     with open(summary_path, "w") as handle:
         yaml.safe_dump(summary, handle, sort_keys=False)
@@ -4728,9 +4896,10 @@ def validate_step1a_barcode_evidence_with_qc_decoder(
 ):
     """Check Step 1a evidence against the QC decoder on rejected pairs only.
 
-    The decoder fits the ordinary full-GEX 3–4M calibration interval, but it
-    then decodes only the small synchronized Step 1a positive FASTQs. This is
-    an independent release check, not a second full-library Step 1c scan.
+    The decoder is the shared native decoder with the library's Step 1a
+    layout, profile and calibration (`make_barcode_corrector`); it decodes
+    only the small synchronized Step 1a positive FASTQs. This is an
+    independent release check, not a second full-library Step 1c scan.
     """
 
     step1a_manifest_path = Path(step1a_manifest_path).expanduser().resolve()
@@ -4759,11 +4928,13 @@ def validate_step1a_barcode_evidence_with_qc_decoder(
     if barcode_corrector is None:
         library = get_library(cfg, library_name)
         full_pairs = resolve_library_pairs(cfg, config_path, library)
+        # Step 1a's own profile: the QC narrowing key never applies here.
         barcode_corrector = make_barcode_corrector(
             cfg,
             config_path,
             library_name,
             [r2_path for _, r2_path in full_pairs],
+            narrow_from_config=False,
         )
 
     expected_header = [
@@ -4778,7 +4949,7 @@ def validate_step1a_barcode_evidence_with_qc_decoder(
         expected_row = next(reader, None)
         for r1, r2 in iter_fastq_pairs(str(rejected_r1), str(rejected_r2)):
             raw_pairs += 1
-            call = barcode_corrector.call(r2.sequence)
+            call = barcode_corrector.call(r2.sequence, len(r1.sequence), r2.quality)
             if call is None or not call.valid:
                 continue
             if expected_row is None:
@@ -4832,6 +5003,17 @@ def audit_guide_assignment_impact(
     guide_cfg = qc.get("guide_assignment_impact", {}) or {}
     if not bool(guide_cfg.get("enabled", False)):
         raise ValueError("guide_assignment_impact.enabled is false")
+    # The comparison replaces the pooled count by the dedicated-only count.
+    # Step 4 keeps no dedicated-only count of 2-read UMIs (B2C section 4.5:
+    # umi_count_r2 is computed on the pooled reads), so detection on
+    # umi_count_r2 cannot be compared source by source.
+    min_reads = _shared_module("pipeline_config").guide_options(cfg)["min_reads_per_umi"]
+    if min_reads != 1:
+        raise ValueError(
+            "the dedicated-versus-combined guide comparison supports "
+            "guide_assignment.min_reads_per_umi: 1 only (got "
+            f"{min_reads}); Step 4 has no dedicated-only count of 2-read UMIs"
+        )
     step1c_template = guide_cfg.get(
         "step1c_manifest_template",
         "{output_dir}/gex_grna_identity/manifests/{library}.step1c.complete.json",
@@ -4866,15 +5048,17 @@ def audit_guide_assignment_impact(
     dedup_ibar = bool(ga.get("umi_dedup_ibar", True))
     group_cols = step4._determine_group_cols(str(dedicated_path), dedup_ibar)
     dual_mode = bool(ga.get("dual_guide_counting_mode", False))
-    library = get_library(cfg, library_name)
+    get_library(cfg, library_name)
     sublib_index = next(
         index for index, row in enumerate(cfg["libraries"])
         if row["sublibrary_name"] == library_name
     )
+    # The per-cell sample is not used by this comparison; Step 4 fills it
+    # from the barcode layout (DESIGN.md section 9).
     combined, merge_stats = step4.stream_library_umi_dedup_sources(
         [("dedicated", dedicated_path), ("gex", gex_path)],
         library_name,
-        library.get("sample_name", library_name),
+        "",
         sublib_index,
         group_cols=group_cols,
         max_umi_edits=int(ga.get("max_umi_edits", 1)),
@@ -4906,7 +5090,13 @@ def audit_guide_assignment_impact(
         cfg["paths"]["grna_reference"],
         cfg.get("_base_config_path") or config_path,
     )
-    ref_df = pd.read_csv(reference_path) if os.path.exists(reference_path) else None
+    # Read as production Step 4 reads it (comment lines, guide names such as
+    # NA kept, numeric positions on the legacy path).
+    ref_df = (
+        step4.read_reference(reference_path, numeric_position=True, dual_mode=dual_mode)
+        if os.path.exists(reference_path)
+        else None
+    )
     annotation_columns = [
         "grna_name", "position", "stem_variant", "pair_id",
         "target_combo", "target_version", "gi_pair", "gi_version",
@@ -4923,6 +5113,12 @@ def audit_guide_assignment_impact(
     dedicated_for_assignment["umi_count_raw"] = dedicated_for_assignment[
         "exact_umi_count_dedicated"
     ]
+    # umi_count_r2 of the ledger counts pooled reads; it does not describe the
+    # dedicated-only molecules and detection does not use it at
+    # min_reads_per_umi 1 (checked above).
+    dedicated_for_assignment = dedicated_for_assignment.drop(
+        columns=["umi_count_r2"], errors="ignore"
+    )
     combined_for_assignment = combined.copy()
     dedicated_for_assignment, dedicated_assignment_frame = (
         step4._annotate_and_assign(
@@ -5040,7 +5236,7 @@ def audit_guide_assignment_impact(
         "cross_source_overlap": overlap_summary,
         "production_merge_statistics": merge_stats,
         "semantics": {
-            "combine_order": "reads_before_depth_filter_and_directional_hamming1_collapse",
+            "combine_order": "reads_pooled_before_the_guide_umi_one_hop_collapse",
             "primary_overlap_key": "(sublibrary, cell, guide sequence, corrected iBAR, exact UMI)",
             "supporting_overlap_key": "primary key plus corrected pB",
         },

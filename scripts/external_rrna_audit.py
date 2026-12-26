@@ -333,12 +333,16 @@ def finalize_command(args) -> None:
         f"{int(row.r1_primary_read_pairs):,} | {row.r1_primary_fraction:.2%} |"
         for row in valid_probes.itertuples()
     )
+    # sample_well_range is the splitpipe.sample_wells text ('A1-B12') or, for
+    # a library with excluded Round-1 wells inside that range, the explicit
+    # list of the wells it samples ('A2,A3,...'), which reads as a list.
     well_range = contract.get("sample_well_range")
-    well_phrase = (
-        f"all {wells} {well_range} physical wells"
-        if well_range
-        else f"all {wells} physical wells"
-    )
+    if not well_range:
+        well_phrase = f"all {wells} physical wells"
+    elif "," in str(well_range):
+        well_phrase = f"all {wells} physical wells ({well_range})"
+    else:
+        well_phrase = f"all {wells} {well_range} physical wells"
     if run["r2_rrna_analysis"] == "disabled-short-read":
         r2_boundary = (
             "- Only R1 was aligned for rRNA. R2 contains the 58-nt Parse "
@@ -386,7 +390,7 @@ barcode-rejected pairs: **{rejected:,} ({rejected / raw:.2%})**.
 |---|---:|---:|
 {round_lines}
 
-The decoder used Parse v1.6.4 `{kit}` v{contract['chemistry']}, {well_phrase},
+The decoder used the barcode layout `{kit}` v{contract['chemistry']}, {well_phrase},
 and the full {contract['round_sequence_counts']['1']}-sequence Round-1
 collection.
 

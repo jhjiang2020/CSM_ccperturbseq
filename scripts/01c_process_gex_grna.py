@@ -21,6 +21,21 @@ from pathlib import Path
 
 import yaml
 
+try:
+    import scripts.grna_io as grna_io
+except ModuleNotFoundError as _error:
+    if _error.name not in ("scripts", "scripts.grna_io"):
+        raise
+    import grna_io
+
+# Same file name as Step 3's per-library record (grna_io.match_record_path);
+# Step 1c rewrites it for the match files it installs.
+STEP_RECORD_SUFFIX = grna_io.MATCH_RECORD_SUFFIX
+STRICT_SETTING_KEYS = (
+    "enabled", "max_guide_edit_distance", "max_ibar_edit_distance",
+    "require_resolved_ibar", "reject_ibar_decoupled",
+)
+
 
 def sha256_file(path):
     digest = hashlib.sha256()
@@ -201,7 +216,6 @@ def install_strict_match_product(match_output, config, library):
     if unfiltered.exists():
         raise RuntimeError(f"refusing existing Step 1c unfiltered product: {unfiltered}")
     os.replace(raw_path, unfiltered)
-    temporary = raw_path.with_name(f".{raw_path.name}.tmp.{os.getpid()}")
     max_guide = int(strict.get("max_guide_edit_distance", 1))
     max_ibar = int(strict.get("max_ibar_edit_distance", 1))
     dual_mode = bool((config.get("guide_assignment", {}) or {}).get("dual_guide_counting_mode", False))
@@ -221,9 +235,10 @@ def install_strict_match_product(match_output, config, library):
         "dropped_ibar_decoupled": 0,
         "dropped_structure_conflict": 0,
     }
-    with gzip.open(unfiltered, "rt", newline="") as source, gzip.open(
-        temporary, "wt", newline=""
-    ) as destination:
+    # Deterministic gzip (no file name, time 0, fixed level), written to a
+    # temporary name and renamed on success (B2C section 4.2).
+    with gzip.open(unfiltered, "rt", newline="") as source, \
+            grna_io.deterministic_gzip_text(raw_path) as destination:
         reader = csv.DictReader(source, delimiter="\t")
         required = {"grna_dist", "ibar_dist", "ibar_seq_corrected"}
         if dual_mode and reject_decoupled:
@@ -270,8 +285,81 @@ def install_strict_match_product(match_output, config, library):
                 continue
             writer.writerow(row)
             counts["retained_matches"] += 1
-    os.replace(temporary, raw_path)
     return raw_path, unfiltered, counts
+
+
+def step_record_path(match_output, library):
+    """The per-library gRNA-arm step record beside a Step 1c match file."""
+    return grna_io.match_record_path(match_output, library)
+
+
+def read_step3_record(match_output, library):
+    """Read and verify the record Step 3 wrote for its raw match file.
+
+    Raises RuntimeError when the record is missing, is not for this library,
+    or no longer matches its outputs.
+    """
+    path = step_record_path(match_output, library)
+    problems = grna_io.verify_step_record(path)
+    if problems:
+        raise RuntimeError(
+            f"Step 3 step record for {library} is missing or does not match its outputs "
+            f"({path}): " + "; ".join(problems)
+        )
+    record = grna_io.read_step_record(path)
+    body = record["body"]
+    if body.get("step") != "step3" or body.get("library") != library:
+        raise RuntimeError(
+            f"{path} is not the Step 3 record of library {library} "
+            f"(step {body.get('step')!r}, library {body.get('library')!r})"
+        )
+    if "matches" not in body.get("outputs", {}):
+        raise RuntimeError(f"Step 3 step record {path} lists no match file")
+    return record
+
+
+def write_step1c_record(match_output, unfiltered_match_output, strict_statistics,
+                        library, manifest, step3_record):
+    """Write the Step 1c record for its match files (B2C section 4.2); call it last.
+
+    The record keeps Step 3's settings (`compat`, reference fingerprint,
+    matching settings) and inputs (the stamp of the Step 1a barcode evidence),
+    adds the strict-matching settings and the Step 1a manifest, and lists the
+    installed match file, the unfiltered Step 3 match file and Step 3's other
+    outputs with their hashes.
+    """
+    path = step_record_path(match_output, library)
+    body = step3_record["body"]
+    strict_settings = {
+        key: strict_statistics[key] for key in STRICT_SETTING_KEYS if key in strict_statistics
+    }
+    strict_counts = {
+        key: value for key, value in strict_statistics.items() if key not in STRICT_SETTING_KEYS
+    }
+    settings = dict(body["settings"])
+    settings["step1c_strict_matching"] = strict_settings
+    inputs = dict(body["inputs"])
+    inputs["step1a_manifest"] = {
+        "path": str(Path(manifest).resolve()),
+        "file_sha256": sha256_file(manifest),
+    }
+    outputs = {"matches": Path(match_output)}
+    if unfiltered_match_output is not None:
+        outputs["matches_unfiltered"] = Path(unfiltered_match_output)
+    for name, stamp in body.get("outputs", {}).items():
+        if name == "matches":
+            continue
+        stored = Path(stamp["path"])
+        outputs[name] = stored if stored.is_absolute() else path.parent / stored
+    extra = {
+        "step3_record_sha256": step3_record["record_sha256"],
+        "step3_extra": body.get("extra", {}),
+        "strict_matching_counts": strict_counts,
+    }
+    return grna_io.write_step_record(
+        path, step="step1c", library=library, settings=settings,
+        inputs=inputs, outputs=outputs, extra=extra,
+    )
 
 
 def main():
@@ -358,19 +446,23 @@ def main():
         from scripts.grna_restart import archive_step1c
     except ModuleNotFoundError:
         from grna_restart import archive_step1c
+    match_output = (
+        namespace_root / "grna_matches" / f"{args.library}_grna_matches.tsv.gz"
+    )
+    # Remove first, write last: no record certifies a partial rebuild.
+    grna_io.remove_step_record(step_record_path(match_output, args.library))
     archive_step1c(namespace_root, args.library)
     subprocess.run(step3, check=True)
 
     barcode_output = barcode_input
-    match_output = (
-        namespace_root / "grna_matches" / f"{args.library}_grna_matches.tsv.gz"
-    )
     missing = [path for path in (barcode_output, match_output) if not path.is_file()]
     if missing:
         raise RuntimeError(
             "Step 1c child commands returned successfully but outputs are missing: "
             + ", ".join(str(path) for path in missing)
         )
+    step3_record = read_step3_record(match_output, args.library)
+    grna_io.remove_step_record(step_record_path(match_output, args.library))
     match_output, unfiltered_match_output, strict_statistics = install_strict_match_product(
         match_output, config, args.library
     )
@@ -429,6 +521,10 @@ def main():
     }
     atomic_json(completion_path, completion)
     print(f"Step 1c completion manifest: {completion_path}")
+    record_path = step_record_path(match_output, args.library)
+    write_step1c_record(match_output, unfiltered_match_output, strict_statistics,
+                        args.library, manifest, step3_record)
+    print(f"Step 1c step record: {record_path}")
 
 
 if __name__ == "__main__":

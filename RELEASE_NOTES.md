@@ -1,5 +1,295 @@
 # Release Notes
 
+## v3.0
+
+Parse split-pipe is no longer run by any step. Read the
+[migration guide](docs/MIGRATING_TO_V3.md) before rerunning a v2.1 project.
+
+### GEX arm without Parse
+
+- Removed the retired Parse wrapper files (`scripts/splitpipe_wrapper.py`, `scripts/splitpipe_gex_wrapper.py`, `scripts/fix_splitpipe_combine.py`, `scripts/01_run_gex_splitpipe.sh`, `patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch`, `tests/test_splitpipe_gex_wrapper.py`); they remain in commit 1e65ba9.
+
+- Native preprocessing decodes barcodes with the same correction rule and
+  statistics as Parse 1.6.4, trims reads and applies the optional GEX gRNA
+  carry-over removal directly. STAR and samtools are called directly; unique
+  and fractional counting, kallisto, Step 1b combining and the completion
+  records are native.
+- Barcode plates are set files under `references/barcode_sets/` (custom CSM
+  sets shipped; Parse stock sets imported once per checkout with
+  `scripts/import_stock_barcode_sets.py`). Configs describe plates and samples
+  with a `barcode_layout` block or, as before, the kit-style `splitpipe` keys.
+  Custom plates, several samples per sublibrary and several sets per round are
+  supported.
+- `scripts/build_gex_reference.py` builds a reference directory from FASTA and
+  GTF; existing Parse-made reference directories still work.
+- Gene names carry no genome suffix by default (`gex_output.gene_names:
+  symbol`; `symbol_genome` keeps `<gene>_<genome>`). Notebooks that look up
+  `<gene>_hg38` need the suffix dropped or `symbol_genome`.
+- STAR and samtools are direct requirements (`requirements_extra.txt`).
+- Kallisto fractional counting caps how far one molecule is spread
+  (`gex_alignment.kallisto.max_genes_per_molecule`, default 1000; `0` = off,
+  the default under `grna_matching.compat: v2_1`): a molecule with more
+  candidate genes is written to no gene but still counts in `tscp_count`
+  (new column `tscp_capped`). On one OPS-B lane 491,593 molecules (0.37 %) were
+  capped; `tscp_count` and the cell call (129,160 cells at 227) did not change;
+  called-cell gene counts fell 0.30 % in total (per cell median -0.27 %, at most
+  -5.1 %; long genes such as CNTNAP2, DMD, CTNNA3 -2 to -5 %; 100 genes with only
+  sliver counts became zero); matrix entries fell from 1.13 billion to 262
+  million and molecule-table rows from 1.77 billion to 382 million; wall time
+  2 h 59 min -> 1 h 47 min, largest process 43.8 GB -> 21.2 GB (`kallisto bus`),
+  node scratch 221 GB -> 59 GB (qacct `maxvmem` unchanged at 190 G). With the
+  cap off every count product is byte-identical to the uncapped route
+  ([CONFIGURATION.md](docs/CONFIGURATION.md#kallisto-fractional-gene-cap)).
+
+### Cell calling
+
+- The kit's per-sublibrary cell number is gone. The knee call is bounded by the
+  declared loaded cells (`libraries[].loaded_cells` or
+  `cell_calling.loaded_cells_per_sublibrary`), or by
+  `cell_calling.expected_cells_per_sublibrary`,
+  `cell_calling.max_cells_per_sublibrary` or a fixed
+  `cell_calling.cell_umi_threshold`. A run with none stops before any work.
+  A fixed threshold declares no cell bound; the pairing checks A8b and B4 need
+  one, so declare `libraries[].loaded_cells` with it (otherwise B4 is
+  `insufficient` in every library and Step 5 stops unless
+  `auto_detect.allow_small_input`).
+- Each call reports the effect of doubling its bound, two comparison rules and
+  a loading record (barcode space, expected sharing, called over loaded).
+- `libraries[].excluded_round1_wells` declares loaded Round-1 wells that belong
+  to no sample; their reads are counted apart. It is valid in both config forms.
+
+### Checks
+
+- Layout auto-detection before decoding (both arms) and checks after each step;
+  see [auto-detection](docs/AUTO_DETECTION.md). An occupied Round-1 well that
+  is in no sample and not excluded now stops the run.
+- Guide-layout checks A10-A15 at Step 2: Step 3's own extraction and
+  matching runs on the detection sample of guide reads with the configured
+  `grna_structure` and with the alternatives the reads suggest (TSO, stems,
+  tracrs, spacer and iBAR lengths, single or dual mode, reversed reference
+  columns). A run stops only when a measured layout at least doubles both the
+  usable and the exactly matching reads (`auto_detect.guide_layout_stop_loss`,
+  default 0.5; 1 never stops on the loss), warns from a 1 % loss, and prints
+  both measures and the measured layout as the remedy; the config against the
+  reference, reads too short, an unexplained second scaffold, a foreign
+  reference and nothing usable stop on their own. `on_mismatch: warn` and
+  `allow_small_input` apply as for the barcode checks; the result is in the
+  detection report, the Step 2 statistics and `uns['guide_layout_detection']`.
+  Step 1a runs the read-free part (A10, nested-pair and tolerance-key warnings)
+  and warns when a fixed `cell_calling.cell_umi_threshold` declares no cell
+  bound. A config error that costs less than half the reads is a warning by
+  default; the rules were revised three times after reviews and tested on two
+  experiments only ([details](docs/AUTO_DETECTION.md#a10-a15--guide-layout-step-2-only)).
+- `submit/submit_barcode_detect.sh` runs the layout checks alone and can
+  suggest a `barcode_layout` block from the reads. Its gRNA arm is held on the
+  library's GEX Step 1a, as Step 2 is: an unfinished Step 1a stops it with one
+  error line (exit 2).
+- Step 5 on a v2.1 output directory keeps the old cell call and does not apply
+  `libraries[].excluded_round1_wells`; it now prints the number of cells per
+  library in excluded wells and records it as
+  `legacy_cells_in_excluded_wells`.
+- Messages: exchanged Step 2 statistics are named as such; a missing Step 1b
+  marker is an `ERROR:` line of Step 5, not a traceback; a degenerate cell
+  calling window names the bound that closed it (the count bound is not
+  helped by a higher cell bound); the B6 missing-contig error lists the
+  contigs with the most gene-table genes first.
+- The quality decoder (`barcode_decoding.<arm>.mode: quality`) is opt-in and
+  experimental; see the README.
+- FASTQ prefixes are literal tokens. A leading or trailing `*` of
+  `gex_prefix` / `grna_prefix` (v2.1 configs) is ignored with a notice; any
+  other wildcard, whitespace or `/` is one ERROR line naming the key, in
+  Step 1a, Step 2 and the layout check. A sublibrary that names a
+  `grna_prefix` without guide FASTQs still stops; the message says to drop
+  `grna_prefix` for a GEX-only sublibrary.
+- A4b leaves out unexplained sequences that occur in the TSO or its reverse
+  complement (`CCCATTCA` in GEX Round 1) and lists them under
+  `chemistry_artifact` with their counts; no level changed.
+- Cell calling records the cell numbers of every slope maximum within 1 % of
+  the best (`knee_ambiguity`) and warns when one differs from the chosen number
+  by more than 25 %; the call is unchanged.
+- Step 2 and Step 4 stops print one `ERROR` line instead of a traceback. The
+  barcode-evidence warnings print their value as a ratio per called cell. In a
+  kit-style config the A-check remedies name the `splitpipe` keys.
+- Single-guide outputs: the eight legacy `obs` guide columns stay categorical
+  as in v2.1; dual-guide-only class counts in `grna_qc_stats.yaml` are null;
+  `uns['grna_calls']['r2_count_key']` is empty when the 2-read layer is absent.
+- The pairing checks A8b (Step 2) and B4 (Step 5) no longer judge on a
+  chance-corrected share. Both compare the barcodes shared by the GEX arm and
+  the guide arm with the overlap expected by chance (from the occupancy of the
+  wells) and with the least overlap the same cells would give (from the
+  library's cell bound), on two guide sets (barcodes with a detected guide,
+  and the top guide barcodes by reads or guide UMIs), and compare the guide
+  arm with every other library of the run, so a swap between two libraries is
+  named; see the [pairing test](docs/AUTO_DETECTION.md#the-pairing-test-a8b-and-b4).
+  The outcome is ok, error or insufficient; B4 stops on error, and on
+  insufficient unless `auto_detect.allow_small_input: true`; A8b stops on
+  error only (insufficient is a warning). New key `auto_detect.pairing_alpha`
+  (0.001). The keys `min_arm_concordance`, `warn_arm_concordance`,
+  `min_overlap_fraction`, `min_arm_overlap` and `min_arm_overlap_barcodes` are
+  still accepted and recorded with the old share fields, give one notice when
+  set, and decide nothing.
+
+  Measured on the validation data (rerun of both data sets from Step 1a with
+  this rule, no override, and the pairing study replayed through the
+  production functions; `output/native_gex_v3_validation_20261224/reports/c1_rerun.md`,
+  sections 2, 3 and 5). In the reruns A8b and B4 are ok in every library,
+  with no warning: the four pilot sublibraries (5,000,000-read-pair slices)
+  and the eight OPS-A sublibraries. In the replay, each GEX arm instance is
+  paired with each guide arm instance of the same data set; "correct" pairs a
+  library's own arms, "wrong" pairs one library's GEX arm with another's
+  guide arm:
+
+  | check | scenarios (GEX x guide) | correct: ok / ok with warning / insufficient / error | wrong: error / insufficient / ok | wrong, pairing alone (no run level): error / insufficient / ok |
+  |---|---|---|---|---|
+  | B4 | 54 (pilot 36: 3 GEX x 12 guide depths, 2,000 pairs to full depth; OPS-A 18: 3 GEX x 6 guide instances) | 288 / 0 / 0 / 0 | 1,432 / 8 / 0 | 1,270 / 170 / 0 |
+  | A8b | 34 (pilot 18: 2 GEX x 9 guide samples; OPS-A 16: 2 GEX x 8 guide samples) | 200 / 0 / 0 / 0 | 1,112 / 0 / 0 | 1,112 / 0 / 0 |
+
+  No correct pairing is error (0 of 488) and no wrong pairing is ok (0 of
+  2,552). The 8 wrong B4 pairings that are insufficient all pair the 505-cell
+  OPS-A sub2 GEX fixture arm with a 50,000-pair guide arm (chance overlap
+  below 1); B4 stops on them unless `allow_small_input`. Every wrong-pairing
+  error is decided by the run level (a swap), because the true partner was in
+  the run; without it B4 leaves 170 wrong OPS-A pairings insufficient (GEX
+  fixture arms of 505-2,178 cells) and calls none ok. The full-depth pilot
+  does not trigger the shared-barcodes warning: its four true pairings are
+  plain ok. Limits: set R (the ranked guide set) was chosen after these tables
+  had been read, and has been tried only on the same sublibraries at a new
+  GEX depth (one lane of the second OPS run, OPS-B sub7, against the eight
+  OPS-A guide arms: the correct pairing ok and the seven wrong ones error),
+  not on new libraries. Cross-experiment pairings (pilot x OPS) are not in the
+  table.
+- B6 gene contigs: every contig of the gene table must be in the alignment
+  header (error); the share of mapped reads on gene-table contigs is an error
+  below `auto_detect.min_contig_fraction` (now 0.50) and a warning below the
+  new `auto_detect.warn_contig_fraction` (0.90). Both messages name the five
+  busiest contigs outside the gene table; the warning points to rRNA on
+  unplaced scaffolds, not to a mismatched index.
+- A2/A3 name one primary check when both fail (the other's message begins
+  "follows from"); A4 lists suggested sets by reads explained and, with A4b,
+  first names a declared row that looks altered.
+- `auto_detect_overrides` (every `auto_detect` key off its default) is recorded
+  in the pre-run and post-run QC records (including the STAR alignment record
+  and the sealed Step 1a completion), in `uns['barcode_detection']` (the union
+  over a library's Step 1a records, and the keys off their defaults in the
+  Step 5 config) and in `combined_adata.record.json`.
+- `code_sha256` (file contents at record time, modules loaded at that moment)
+  and `peak_rss_bytes` (peak memory of the process and of its children so far)
+  are recorded in `run_definition.json` and every step record that carries the
+  code identity; both are never compared and outside every hashed body.
+- STAR's empty `barcode_head_STARtmp/` is removed and `barcode_headSJ.out.tab`
+  is kept as `barcode_headSJ.out.tab.gz`.
+- Known issue: A5 warns that the declared stock Round-2 wells A9, B8 and G2
+  (and F9 in most guide arms) are empty. They were empty in every library
+  validated so far (28 libraries of two experiments); the whitelist is
+  unchanged pending more libraries, and the A5 remedy says so when the
+  layout uses the stock Round-2 set (`parse-v1`); see
+  [Known open issues](docs/AUTO_DETECTION.md#known-open-issues).
+
+### Guide steps
+
+- Three guide-counting fixes, on by default: the UMI count no longer depends on
+  read order; an exact match to another designed iBAR is no longer corrected
+  away; guide names with two spacers keep both. `grna_matching.compat: v2_1`
+  restores the two matcher rules for comparison.
+- Every detected guide is recorded per barcode (`grna_cell_guides.tsv.gz`),
+  with construct annotation (`grna_cell_constructs.tsv.gz`) and counts from
+  UMIs with at least 2 reads (`umi_count_r2`, `grna_umi_matrix_r2.mtx`).
+  `guide_assignment.min_reads_per_umi` now selects the count used for
+  detection only.
+- iBAR UMI counts (single-guide runs with iBARs only): each detected guide's
+  UMIs in a cell are classed by their reads' iBAR after Step 3's correction as
+  own (an iBAR the reference gives this guide), other (an iBAR the reference
+  gives only to other guides) or unmatched (none, or not a reference iBAR);
+  the three sum to the guide's UMI count. Step 4 adds `umi_count_ibar_own`,
+  `umi_count_ibar_other` and `umi_count_ibar_unmatched` to
+  `grna_cell_guides.tsv.gz` and the totals `ibar_umis` to
+  `grna_qc_stats.yaml`; Step 5 carries the columns with the guide table and
+  adds `obs['grna_ibar_own_umis']`, `obs['grna_ibar_other_umis']`,
+  `obs['grna_ibar_unmatched_umis']` and `uns['grna_calls']['ibar_umis']`
+  (totals and shares per library; also in `combined_adata.record.json`).
+  Information only: no call, threshold or class reads them. Absent in dual
+  mode, without iBARs (`grna_structure.ibar_length: 0`, or a guide design
+  whose reference has no iBAR) and under `grna_matching.compat: v2_1`.
+- Steps 3, 4 and 5 write records with output hashes; Step 3 output order is
+  deterministic; gzip outputs are byte-reproducible. Step 4 QC statistics that
+  count barcodes are renamed (listed in the migration guide).
+- Step 5 adds new `obs`, `obsm` and `uns` fields (guide calls, cell calling,
+  loading, layout-check verdicts, arm overlap, barcode evidence), writes
+  `combined_adata.record.json` and `barcode_evidence/<sublibrary>.tsv.gz`, and
+  stops on inconsistent inputs unless a named override is given.
+  `uns['library_info']` is now a table. `var.index.name` is `gene` as in
+  v2.1, `feature_id` / `feature_type` are dropped from `var`, and categorical
+  `obs` columns store categories in lexicographic order (compare decoded
+  values, not codes).
+- New flags `--legacy-step3`, `--allow-missing-library` and `--legacy-step4`
+  (also on `submit/submit_pipeline.sh`) accept older or incomplete inputs and
+  are recorded.
+
+### Removed or changed
+
+- Step 1a options of the Parse wrapper are refused (exit 2). The
+  existing-alignment sandbox route is refused. v2.1 output directories are not
+  resumable by Step 1a; Step 5 can rebuild their final object with
+  `--legacy-step4`.
+- Not produced any more: the annotated BAM, the Parse `report/` folder,
+  `run_proc_def.json`, `gex_umi_policy.json`, `gex_star_parameters/`.
+- QC: the GEX carry-over QC reads `molecule_estimation.process_dir_template`;
+  its Parse-model barcode keys are ignored with a warning, and its
+  guide-impact audit requires `guide_assignment.min_reads_per_umi: 1`. QC and
+  benchmark scripts that reuse Step 3 follow the new matcher rules unless
+  `grna_matching.compat: v2_1`.
+- Pilot audit products: the barcode crossover `decoder_summary.csv` gains
+  `barcode_source`, the Step 2 profile is labelled as the config layout, and
+  `downsampling/grna_<lib>_ledger_parity.json` is new.
+
+### Validation
+
+- v3.0 was compared with the previous pipeline on 5,000,000-read-pair slices
+  of the four pilot sublibraries (C1, C2, T1, T2) and, where noted, on the
+  full pilot.
+- Barcode decoding and read preprocessing are exact: the same accepted reads
+  and the same counters in all four sublibraries, with decontamination on and
+  off. The Step 2 guide tables are byte-identical.
+- Cell calls are exact: cutoffs 53 / 50 / 33 / 30 and 7,130 / 7,040 / 11,301 /
+  11,755 cells, the same cells as before. The gene of every read is unchanged;
+  native counting keeps 16 reads per sublibrary that the old counter dropped,
+  so 6-11 matrix entries per sublibrary are higher by 1.
+- With the new defaults, Round-1 wells A1/B1 are excluded and the cell bound
+  comes from the loaded cells. The full-depth native chain on the pilot calls
+  7,163 / 6,968 / 11,349 / 11,622 cells (37,102), against 7,187 / 6,994 /
+  11,284 / 11,621 (37,086) before; 31,274 cells have a guide. Each call is
+  within 0.009 % of the number expected from Parse's counts.
+- The guide-rule fixes change the guide call of 182 of 37,086 pilot cells:
+  cells with a guide go from 31,246 to 31,232.
+- The kallisto and STAR fractional routes reproduce their count products
+  exactly. Their filtered cell calls move by -121 to +34 cells per sublibrary
+  at the default `input_min_tscp: 1` and are exact with `input_min_tscp: 3`.
+- Step 1a on a full-depth sublibrary (363.6 M read pairs) took 1 h 27 min at
+  16 slots, peaking at 41 G of memory.
+- Pairing checks A8b and B4: replayed on the pilot and OPS-A, no correct
+  pairing is an error and no wrong pairing is ok (3,040 B4 pairings).
+- Guide-layout checks A10-A15: 0 of 180 correct configurations on unmodified
+  reads stop, 650 of 650 gross errors stop, 0 crashes in 3,506 cases; 0 false
+  stops in the re-check of the implemented module (412 cases). The six
+  documented limits are in `docs/AUTO_DETECTION.md`.
+- kallisto fractional on one OPS-B lane (402 M pairs): the memory fix and the
+  gene cap of 1,000 take the run from 10,907 s and 142 GB in one process to
+  6,436 s and 21 GB, matrix entries from 1.13 billion to 262 million; the
+  129,160 cells are unchanged.
+- OPS: the loaded-cell number 80,000 is a placeholder and too low; read
+  volume above one lane (about 400 M pairs) is not validated.
+- Settled by the designer after validation: the twofold margin applies to
+  tuned thresholds, measured on the shortfall for shares whose error level is
+  above 0.5, and not to the physical bound of called over loaded cells; the R
+  reference check of the inflection rule is not required (it can only warn);
+  the per-cell bound on the two guide fixes is sufficient; the quality
+  decoder stays opt-in and experimental, judged on the duplicate-concordance
+  key without TSO-led and homopolymer-led reads; the inaccurate stop message
+  for exchanged Step 2 statistics is fixed. Not run: the a6 reader. These
+  items and every open question are listed in
+  `output/native_gex_v3_validation_20261224/reports/SUMMARY.md`. The full
+  evidence is indexed in `output/native_gex_v3_validation_20261224/MANIFEST.md`.
+
 ## v2.1 (2026-11-04)
 
 - Added `grna_structure.relaxed_structure` and annotated limits to the standard

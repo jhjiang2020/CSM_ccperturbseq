@@ -92,99 +92,6 @@ def iter_fastq_sequence_pairs(r1_path: str, r2_path: str):
             yield r1[1].decode("ascii"), r2[1].decode("ascii")
 
 
-def _fit_perfect_counts_fast(corrector, r2_paths, sample_start: int, sample_end: int):
-    """Fit the exact production threshold with a sequence-only binary parser."""
-    if sample_start < 0 or sample_end <= sample_start:
-        raise ValueError("barcode calibration interval must satisfy 0 <= start < end")
-    counts = Counter()
-    index = 0
-    for r2_path in qc.normalize_fastq_paths(r2_paths):
-        if index >= sample_end:
-            break
-        with _open_fastq_binary(r2_path) as handle:
-            record_number = 0
-            while index < sample_end:
-                record_number += 1
-                record = _read_fastq_record_binary(
-                    handle,
-                    r2_path,
-                    record_number,
-                )
-                if record is None:
-                    break
-                if index >= sample_start:
-                    sequence = record[1].decode("ascii")
-                    umi, bc1, bc2, bc3 = corrector.raw_parts(sequence)
-                    if (
-                        umi
-                        and bc1 in corrector.sequences_by_round[1]
-                        and bc2 in corrector.sequences_by_round[2]
-                        and bc3 in corrector.sequences_by_round[3]
-                    ):
-                        counts[(bc1, bc2, bc3)] += 1
-                index += 1
-    corrector.perfect_combination_counts = counts
-    if counts:
-        ordered = sorted(counts.values(), reverse=True)
-        total = sum(ordered)
-        cumulative = 0
-        threshold = ordered[-1]
-        best_delta = float("inf")
-        for value in ordered:
-            cumulative += value
-            delta = abs(cumulative / total - corrector.perfect_cell_fraction)
-            if delta < best_delta:
-                best_delta = delta
-                threshold = value
-        corrector.perfect_count_threshold = max(5, int(threshold))
-
-
-def make_barcode_corrector_fast(
-    cfg: dict,
-    config_path: str,
-    library_name: str,
-    r2_paths,
-):
-    """Construct the production corrector with an equivalent faster calibration scan."""
-    molecule_cfg = cfg["gex_grna_contamination_qc"]["molecule_estimation"]
-    template = molecule_cfg.get(
-        "barcode_data_template",
-        "{output_dir}/gex_{library}/process/barcode_data.csv",
-    )
-    barcode_path = qc.resolve_path(
-        template.format(
-            output_dir=cfg["paths"]["output_dir"],
-            library=library_name,
-        ),
-        config_path,
-    )
-    if not Path(barcode_path).is_file():
-        raise FileNotFoundError(
-            f"Molecule estimation requires split-pipe barcode data: {barcode_path}"
-        )
-    barcode_df = qc.pd.read_csv(barcode_path, comment="#")
-    corrector = qc.PilotBarcodeCorrector(
-        barcode_df,
-        str(
-            molecule_cfg.get(
-                "amplicon_sequence",
-                "NNNNNNNNNN33333333ATGAGGGGTCAG22222222TCCAACCACCTC11111111",
-            )
-        ),
-        max_mismatches=int(molecule_cfg.get("barcode_max_mismatches", 2)),
-        perfect_cell_fraction=float(
-            molecule_cfg.get("perfect_barcode_cell_fraction", 0.92)
-        ),
-    )
-    _fit_perfect_counts_fast(
-        corrector,
-        r2_paths,
-        int(molecule_cfg.get("barcode_sample_start", 3_000_000)),
-        int(molecule_cfg.get("barcode_sample_end", 4_000_000)),
-    )
-    return corrector
-
-
 def canonical_json_sha256(payload: object) -> str:
     serialized = json.dumps(
         payload,
@@ -382,7 +289,7 @@ def _accumulate_batch(
             _SHORT_CONFIG,
         )
         barcode = (
-            _BARCODE_CORRECTOR.call(r2_sequence)
+            _BARCODE_CORRECTOR.call(r2_sequence, len(r1_sequence))
             if _BARCODE_CORRECTOR is not None
             else None
         )
@@ -595,7 +502,7 @@ def _accumulate_artifact_batch(
         full = _MODEL.classify_full(r1_sequence)
         short = _MODEL.short_features(r1_sequence, _READ_LENGTH, _SHORT_CONFIG)
         barcode = (
-            _BARCODE_CORRECTOR.call(r2_sequence)
+            _BARCODE_CORRECTOR.call(r2_sequence, len(r1_sequence))
             if _BARCODE_CORRECTOR is not None
             else None
         )
@@ -923,7 +830,7 @@ def scan_library(
 
     _MODEL = qc.make_model(cfg, config_path)
     _BARCODE_CORRECTOR = (
-        make_barcode_corrector_fast(
+        qc.make_barcode_corrector(
             cfg,
             config_path,
             library_name,
@@ -979,17 +886,9 @@ def scan_library(
             truth_counts["hard_negative_selected_filter_call"]
         ),
     }
-    barcode_summary = None
-    if _BARCODE_CORRECTOR is not None:
-        barcode_summary = {
-            "perfect_combination_sample_count": int(
-                sum(_BARCODE_CORRECTOR.perfect_combination_counts.values())
-            ),
-            "perfect_combination_count_threshold": int(
-                _BARCODE_CORRECTOR.perfect_count_threshold
-            ),
-            "maximum_barcode_mismatches": _BARCODE_CORRECTOR.max_mismatches,
-        }
+    barcode_summary = (
+        _BARCODE_CORRECTOR.summary() if _BARCODE_CORRECTOR is not None else None
+    )
     canonical_values = {
         "records_evaluated": records_evaluated,
         "raw_read_prevalence": raw_prevalence,
@@ -1009,14 +908,11 @@ def scan_library(
     index_stats = {
         "guide": _MODEL.guide_index.stats.__dict__,
         "template_prefix": _MODEL.template_prefix_index.stats.__dict__,
-        "barcodes": {
-            str(round_number): index.stats.__dict__
-            for round_number, index in (
-                _BARCODE_CORRECTOR.index_by_round.items()
-                if _BARCODE_CORRECTOR is not None
-                else []
-            )
-        },
+        "barcodes": (
+            _BARCODE_CORRECTOR.index_summary()
+            if _BARCODE_CORRECTOR is not None
+            else {}
+        ),
     }
     return {
         "records": records_evaluated,

@@ -46,6 +46,17 @@ ARMS = tuple(f"{b}_{a}_{u}" for b in BACKENDS for a in ASSIGNMENTS for u in UMIS
 SCRIPT = Path(__file__).resolve()
 SCRIPTS = SCRIPT.parent
 PATCH = SCRIPTS.parent / "patches/parsebio_splitpipe_1.6.4_gex_decontamination.patch"
+PARSE_WRAPPER = SCRIPTS / "splitpipe_gex_wrapper.py"
+RETIRED_PARSE_MESSAGE = (
+    "The Parse split-pipe wrapper (scripts/splitpipe_gex_wrapper.py and its decontamination patch) "
+    "was retired in v3, so this legacy Parse arm cannot run here; commit 1e65ba9 is the last one "
+    "that contains it.")
+
+
+def require_parse_wrapper():
+    """Stop the legacy Parse arm early with one clear message when the wrapper is gone."""
+    if not PARSE_WRAPPER.is_file() or not PATCH.is_file():
+        raise SystemExit(RETIRED_PARSE_MESSAGE)
 
 
 def arm_options(arm):
@@ -138,6 +149,8 @@ def benchmark_sources(directory=None):
         name = pending.pop()
         if name in found:
             continue
+        if not (directory / name).is_file():
+            continue  # the retired Parse wrapper is absent from v3 trees
         found.add(name)
         tree = ast.parse((directory / name).read_text(), filename=name)
         candidates = set()
@@ -159,6 +172,7 @@ def contract(args):
     vendor = Path(cfg["paths"]["splitpipe_dir"])
     files = benchmark_sources() + [PATCH, vendor / "split-pipe"]
     files += [vendor / "splitpipe" / name for name in ("preprocess.py", "align.py", "molinfo.py", "dge.py")]
+    files = [path for path in files if path != PATCH or path.is_file()]  # patch retired in v3
     digest = hashlib.sha256()
     for path in files:
         digest.update(path.name.encode())
@@ -332,6 +346,7 @@ def internal_command(args, action, arm=None):
 
 
 def parse_command(args, mode, root, extra=()):
+    require_parse_wrapper()
     cfg = config_for(args)
     return [sys.executable, str(SCRIPTS / "splitpipe_gex_wrapper.py"),
             "--wrapper_splitpipe_dir", cfg["paths"]["splitpipe_dir"],
@@ -654,6 +669,7 @@ def internal(args):
         folder = cache / "kallisto"
         dump_pickle(folder / "format.pickle", prepare_fastqs(pre / "process/barcode_head.fastq", folder / "cdna.fastq", folder / "tags.fastq"))
     elif args.action == "native":
+        require_parse_wrapper()
         try:
             from scripts.splitpipe_gex_wrapper import install_runtime_overlay
         except ModuleNotFoundError:

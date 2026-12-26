@@ -47,9 +47,15 @@ def main():
             row['normal_parent_same_ibar'] = int(bool(int(row['normal_left_guide_same_ibar_reads']) or
                                                        int(row['normal_right_guide_same_ibar_reads'])))
             row['umi_family'] = row['umi']
-        # Same observed junction/iBAR, same cell, one-edit directional merging.
-        for row in sorted(lib_molecules, key=lambda r: -int(r['all_reads_same_barcode_umi'])):
-            for major in lib_molecules:
+        # Same observed junction/iBAR, same cell, one-edit merging with the
+        # count rule of the shared guide collapse (scripts/guide_umi.py,
+        # B2C section 4.1): molecules are ranked by reads, ties by UMI
+        # sequence, so the families do not depend on file order. The
+        # candidate-overlap conditions below make this a report-specific
+        # grouping, not a guide count.
+        ranked = sorted(lib_molecules, key=lambda r: (-int(r['all_reads_same_barcode_umi']), r['umi']))
+        for row in ranked:
+            for major in ranked:
                 if major['bc_wells'] != row['bc_wells'] or major['umi'] == row['umi']:
                     continue
                 if int(major['all_reads_same_barcode_umi']) <= int(row['all_reads_same_barcode_umi']):
@@ -129,7 +135,7 @@ def main():
              f'**{total_reads:,} exact-outer-anchor/Q30 reads** with two reference-supported spacer segments '
              'separated by an internal stem or retained stem prefix. '
              f'These support **{total_umis:,} distinct barcode/raw-UMI groups** in '
-             f'**{good_cells:,} GEX-good human cells**. A one-edit directional collapse within the same cell/junction/iBAR '
+             f'**{good_cells:,} GEX-good human cells**. A one-edit collapse within the same cell/junction/iBAR '
              f'gives **{families:,} UMI families**. '
              f'**{full:,} reads** contain two complete exact reference spacers with an exact internal stem prefix of at least 16 nt.', '',
              '| Library | Signature reads | Raw barcode/UMI groups | One-edit UMI families | GEX-good cells | Same barcode/UMI/iBAR also has normal parent guide | Full exact spacer pairs, reads |',
@@ -159,7 +165,7 @@ def main():
               'with a 15-nt retained stem prefix. Its shorter stem prefix places it outside the stricter ≥16-nt full-pair tier.', '',
               'The two T2 FDX1 raw UMIs `TCCCGTTTAT` and `TCCCATTTAT` differ by one base, '
               'occur in the same cell with the same junction/iBAR, and have 40 versus 1 total reads. '
-              'Their directional merge accounts for the difference between seven raw groups and six UMI families.', '']
+              'Their one-edit merge accounts for the difference between seven raw groups and six UMI families.', '']
     sensitivity_path = args.run / 'junction_sensitivity.json'
     if sensitivity_path.exists():
         sensitivity = json.loads(sensitivity_path.read_text())
@@ -250,7 +256,7 @@ def main():
               '- An internal stem requires at least 12 exact consecutive bases from its 5′ end, or a full 19-nt stem with at most two substitutions. Both flanking segments must match at least 15 contiguous reference-spacer bases with at most one mismatch. The second segment is searched on both strands, allowing up to three terminal extra bases.',
               '- A full exact spacer pair requires two complete exact reference sequences and at least 16 exact internal-stem bases; partial matches are explicitly labelled. Shared spacer identities and tied references are retained as ambiguous annotations.',
               '- Junction positions in repetitive or homologous bases can have equivalent alignments. A reported retained prefix is a sequence description, not an experimentally resolved recombination breakpoint.',
-              '- Primary barcode/UMI counts use the existing Step 2 barcode corrections and raw UMI strings. The separately reported one-edit directional UMI families merge only the same cell/junction/iBAR and require larger-count ≥2×smaller-count−1. Human GEX-good cells use the combined pilot metadata and its established __s1/__s2 library mapping.',
+              '- Primary barcode/UMI counts use the existing Step 2 barcode corrections and raw UMI strings. The separately reported one-edit UMI families merge only the same cell/junction/iBAR and require larger-count ≥2×smaller-count−1. Human GEX-good cells use the combined pilot metadata and its established __s1/__s2 library mapping.',
               '- These findings establish spacer–stem–spacer sequence products. They do not establish that a DNA-integrated cassette has this structure, or estimate a recombination rate. Confirming a construct-level defect requires sequencing across the suspected junction in the plasmid/integrated-cassette DNA.',
               '- Complete outer-structure validation is limited by the R1 span (typically at most a 71-nt interval with a 7-nt capture prefix in a 150-nt read).', '',
               '## Detailed files', '',

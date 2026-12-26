@@ -122,8 +122,7 @@ python scripts/00_format_reference.py --check-only references/grna_ibar_referenc
 **Entry points:** [Step 1a worker](../submit/submit_step1a_gex_array.sh) →
 [Step 1b combine worker](../submit/submit_step1b_gex_combine.sh), plus optional
 Step 1c. Submit with `submit/submit_pipeline.sh --step 1`. The historical
-`01_run_gex_splitpipe.sh` delegates to that UGER launcher; it is not a portable
-local runner. [Portable execution](RUNNING.md#another-scheduler-or-an-existing-linux-allocation).
+`01_run_gex_splitpipe.sh` was removed in v3; native Step 1a is `scripts/run_gex_step1a.py` (see [migrating to v3](MIGRATING_TO_V3.md)). [Portable execution](RUNNING.md#another-scheduler-or-an-existing-linux-allocation).
 
 ### Step 1a: shared Parse preprocessing
 

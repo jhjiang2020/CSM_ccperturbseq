@@ -8,6 +8,15 @@ source "$PROJECT_DIR/analysis/scripts/submit_lib.sh"
 case "$core" in /*) ;; *) core="$PROJECT_DIR/$core" ;; esac
 export CORE_DIR="$core" BENCH_STAGE="$stage"
 export ASSIGN_PREFIX="${ASSIGN_PREFIX:-/medpop/rgupta/Jiahao/venvs/csm_assign_20261116_v2}"
+# A non-default config (CSM_CONFIG) reaches the worker, which otherwise reads
+# $PROJECT_DIR/config.yaml; a relative path is resolved here, at submission.
+passed=PROJECT_DIR,CORE_DIR,RUN_DIR,BENCH_STAGE,ASSIGN_PREFIX
+if [[ -n "${CSM_CONFIG:-}" ]]; then
+  case "$CSM_CONFIG" in /*) ;; *) CSM_CONFIG="$PWD/$CSM_CONFIG" ;; esac
+  [[ -f "$CSM_CONFIG" ]] || csm_die "CSM_CONFIG not found: $CSM_CONFIG"
+  export CSM_CONFIG
+  passed="$passed,CSM_CONFIG"
+fi
 export RUN_DIR="$core/jobs/${stage}_$(date -u +%Y%m%dT%H%M%S)"
 [[ ! -e "$RUN_DIR" ]] || csm_die 'Submission directory exists'
 mkdir -p "$RUN_DIR"
@@ -31,7 +40,7 @@ csm_require_uger
 holds=(); [[ -z "$dependency" ]] || holds=(-hold_jid "$dependency")
 job="$(csm_qsub -N "ga_$stage" -q broad -hard -l os=RedHat8 "${resources[@]}" \
  ${array[@]+"${array[@]}"} ${holds[@]+"${holds[@]}"} -j y -o "$RUN_DIR" \
- -v PROJECT_DIR,CORE_DIR,RUN_DIR,BENCH_STAGE,ASSIGN_PREFIX "$self/assignment_benchmark_worker.sh")"
+ -v "$passed" "$self/assignment_benchmark_worker.sh")"
 [[ "$job" =~ ^[0-9]+ ]] || csm_die "Bad job ID: $job"
 printf '%s\n' "$job" > "$RUN_DIR/job_id.txt"
 printf '%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$stage" "$job" "$RUN_DIR" >> "$core/submissions.tsv"

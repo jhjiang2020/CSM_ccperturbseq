@@ -13,9 +13,25 @@ from pathlib import Path
 
 import pandas as pd
 import yaml
-from benchmark_grna_recovery import load, worker_config
-from grna_recovery import recovery_contract, settings
-import relaxed_structure
+
+try:
+    from scripts.benchmark_grna_recovery import load, worker_config
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.benchmark_grna_recovery"):
+        raise
+    from benchmark_grna_recovery import load, worker_config
+try:
+    from scripts.grna_recovery import recovery_contract, settings
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.grna_recovery"):
+        raise
+    from grna_recovery import recovery_contract, settings
+try:
+    import scripts.relaxed_structure as relaxed_structure
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.relaxed_structure"):
+        raise
+    import relaxed_structure
 
 
 def run(library, base, out):
@@ -23,10 +39,12 @@ def run(library, base, out):
     base, out = root/base, root/out/library
     out.mkdir(parents=True, exist_ok=False)
     cfg = yaml.safe_load((base/'config.yaml').read_text())
-    ref = pd.read_csv(cfg['paths']['grna_reference']).fillna('')
-    policy = relaxed_structure.load(cfg, ref)
     step3 = load(root/'scripts/03_match_grna_ibar.py', 'refresh_step3')
     step4 = load(root/'scripts/04_assign_grna_to_cells.py', 'refresh_step4')
+    # The reference is read as Steps 3 and 4 read it (`#` comments, a guide
+    # named NA stays a name); the legacy assignment needs numeric positions.
+    ref = step4.read_reference(cfg['paths']['grna_reference'])
+    policy = relaxed_structure.load(cfg, ref)
     step1c = load(root/'scripts/01c_process_gex_grna.py', 'refresh_step1c')
     wc = worker_config(cfg, ref)
     relaxed_structure.apply_worker(wc, policy['design_contract'])
@@ -56,11 +74,14 @@ def run(library, base, out):
     index = [v['sublibrary_name'] for v in cfg['libraries']].index(library)
     ga = cfg['guide_assignment']
     counts, stats = step4.stream_library_umi_dedup_sources(
-        paths, library, cfg['libraries'][index]['sample_name'], index, cols,
+        paths, library, cfg['libraries'][index].get('sample_name', ''), index, cols,
         ga.get('max_umi_edits',1), ga.get('min_reads_per_umi',1),
         require_resolved_ibar_sources={'gex'})
     available = [c for c in ['grna_name','pair_id','position','target_combo','target_version','gi_pair','gi_version'] if c in ref]
-    counts, calls = step4._annotate_and_assign(counts, ref, available, cols, ga)
+    annotation_ref = step4.read_reference(
+        cfg['paths']['grna_reference'], numeric_position=True,
+        dual_mode=bool(ga.get('dual_guide_counting_mode', False)))
+    counts, calls = step4._annotate_and_assign(counts, annotation_ref, available, cols, ga)
     counts.to_csv(out/'combined_umi_counts.csv.gz', index=False)
     calls.to_csv(out/'combined_assignments.csv.gz', index=False)
     summaries = []

@@ -123,7 +123,6 @@ submit_all() {
             CSM_RRNA_REFERENCE_DIR="${REFERENCE_DIR}" \
             CSM_RRNA_SCRATCH_ROOT="${SCRATCH_BASE}/${sample}" \
             CSM_RRNA_LOG_DIR="${audit_root}/logs" \
-            CSM_RRNA_SAMPLE_WELLS="A1-B12" \
             CSM_RRNA_EXPECTED_R1_LENGTH=150 \
             CSM_RRNA_EXPECTED_R2_LENGTH=150 \
             CSM_RRNA_R2_MODE="enabled" \

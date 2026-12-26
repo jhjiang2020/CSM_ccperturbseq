@@ -223,36 +223,40 @@ def _read_fastq_sequences(path: Path, limit: int) -> list[str]:
 
 
 def verify_read_roles_command(args) -> None:
-    """Confirm R2, not R1, carries the Parse barcode amplicon.
+    """Confirm R2, not R1, carries the barcode amplicon.
 
-    Parse geometry puts the cDNA in R1 and the 58-nt technical amplicon in R2. A
-    swapped manifest would silently align barcodes against the rRNA reference and
-    report a meaningless rRNA fraction, so the roles are measured, not assumed.
+    Split-pool geometry puts the cDNA in R1 and the technical amplicon (58 nt in
+    the v3 read structure) in R2. A swapped manifest would silently align
+    barcodes against the rRNA reference and report a meaningless rRNA fraction,
+    so the roles are measured, not assumed. Whitelists and barcode windows come
+    from the barcode layout of the config (``barcode_layout`` block, or the
+    legacy ``splitpipe`` keys); the layout of ``--library`` is used, by default
+    the first library of the config.
     """
-    # Imported here rather than at module scope: this is the only command that
-    # needs split-pipe, and the sample-sheet and QC commands are also used from
-    # environments where it is not importable.
+    # Imported here rather than at module scope: the sample-sheet and QC
+    # commands are also used from environments without the pipeline modules.
     try:
-        from scripts.barcode_contract import (
-            expand_well_range,
-            load_runtime_kit_contract,
-        )
-        from scripts.barcode_rejection_qc import setup_runtime
-    except ImportError:
-        from barcode_contract import expand_well_range, load_runtime_kit_contract
-        from barcode_rejection_qc import setup_runtime
+        import scripts.barcode_rejection_qc as barcode_qc
+    except ModuleNotFoundError as error:
+        if error.name not in ("scripts", "scripts.barcode_rejection_qc"):
+            raise
+        import barcode_rejection_qc as barcode_qc
 
-    with open(args.config) as handle:
-        cfg = yaml.safe_load(handle)
-    bcinfo, _kits, kit, chemistry, amplicon = setup_runtime(cfg)
-    contract = load_runtime_kit_contract(
-        bcinfo,
-        library="read_role_check",
-        kit=kit,
-        chemistry=chemistry,
-        amplicon_sequence=amplicon,
-        sample_wells=expand_well_range(str(cfg["splitpipe"]["sample_wells"])),
-    )
+    config_path = Path(args.config).resolve()
+    cfg = barcode_qc.load_audit_config(config_path)
+    library = getattr(args, "library", None)
+    if not library:
+        names = barcode_qc.pipeline_config.library_names(cfg)
+        if not names:
+            raise SystemExit(
+                f"{config_path}: config key libraries is empty; verify-read-roles "
+                "needs a library to load the barcode layout (--library)"
+            )
+        library = names[0]
+    layout = barcode_qc.config_layout(cfg, config_path, library)
+    kit, chemistry = barcode_qc.layout_labels(cfg, config_path, layout)
+    contract = barcode_qc.audit_whitelist(layout, kit=kit, chemistry=chemistry)
+    amplicon = contract.amplicon_sequence
     table = contract.barcode_table
     whitelists = {
         round_number: set(
@@ -286,6 +290,8 @@ def verify_read_roles_command(args) -> None:
         "schema_version": 1,
         "kit": kit,
         "chemistry": chemistry,
+        "library": library,
+        "whitelist_identity": contract.artifact_sha256,
         "amplicon_length": len(amplicon),
         "barcode_spans": {
             str(round_number): list(span) for round_number, span in spans.items()
@@ -305,7 +311,7 @@ def verify_read_roles_command(args) -> None:
     destination.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     if payload["barcode_read"] != "R2":
         raise SystemExit(
-            "R1 matched the Parse barcode whitelist better than R2 "
+            "R1 matched the barcode whitelist better than R2 "
             f"({observed['R1']['fraction']:.2%} versus "
             f"{observed['R2']['fraction']:.2%}). The mates are swapped relative "
             f"to the audit's expectation. Detail: {destination}"
@@ -314,8 +320,9 @@ def verify_read_roles_command(args) -> None:
         raise SystemExit(
             f"Only {observed['R2']['fraction']:.2%} of R2 records matched all "
             "three Round whitelists exactly, below the required "
-            f"{args.minimum_fraction:.2%}. Either the kit/well configuration is "
-            f"wrong or these are not Parse libraries. Detail: {destination}"
+            f"{args.minimum_fraction:.2%}. Either the barcode layout of the config "
+            "(barcode_layout block, or splitpipe.kit/chemistry) is wrong or these "
+            f"are not split-pool libraries. Detail: {destination}"
         )
     print(destination)
 
@@ -441,6 +448,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     roles = subparsers.add_parser("verify-read-roles")
     roles.add_argument("--config", required=True)
+    roles.add_argument(
+        "--library",
+        default=None,
+        help="Library whose barcode layout is used; default: the first library of the config",
+    )
     roles.add_argument("--r1", required=True)
     roles.add_argument("--r2", required=True)
     roles.add_argument("--records", type=int, default=100_000)

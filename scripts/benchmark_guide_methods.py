@@ -23,6 +23,39 @@ def write_json(path, value):
     path.write_text(json.dumps(value,indent=2,default=str)+'\n')
 
 
+def _object_text(frame):
+    """Copy of ``frame`` whose index and text columns are object dtype.
+
+    anndata 0.12.10 cannot write pandas string-dtype arrays (pandas 3 infers
+    them for every text column and index), so obs/var go to object first.
+    Categorical columns keep their codes; string-dtype categories become object.
+    """
+    frame=frame.copy()
+    frame.index=pd.Index(np.asarray([str(v) for v in frame.index],dtype=object),dtype=object,name=frame.index.name)
+    for column in frame.columns:
+        values=frame[column]
+        if isinstance(values.dtype,pd.CategoricalDtype):
+            categories=values.cat.categories
+            if pd.api.types.is_string_dtype(categories.dtype) and categories.dtype!=object:
+                frame[column]=pd.Categorical.from_codes(
+                    values.cat.codes.to_numpy(),
+                    categories=pd.Index(np.asarray(categories.astype(object),dtype=object),dtype=object),
+                    ordered=values.cat.ordered)
+            continue
+        if pd.api.types.is_string_dtype(values.dtype) or values.dtype==object:
+            frame[column]=pd.Series(np.asarray(values.astype(object),dtype=object),index=frame.index,dtype=object)
+    return frame
+
+
+def write_h5ad(adata, path):
+    """Write ``adata`` after making obs/var text and both indexes object dtype."""
+    obs,var=_object_text(adata.obs),_object_text(adata.var)
+    adata.obs_names=obs.index; adata.var_names=var.index
+    for column in obs.columns: adata.obs[column]=obs[column]
+    for column in var.columns: adata.var[column]=var[column]
+    adata.write_h5ad(path)
+
+
 def require(path):
     if not path.is_file(): raise RuntimeError(f'Incomplete dependency: {path}')
 
@@ -130,7 +163,7 @@ def export(core, include_historical=True):
     x=sparse.load_npz(dest/'combined.npz')
     a=ad.AnnData(x,obs=cells.set_index('cell_id'),var=guides.set_index('grna_name'))
     a.obs['batch']=a.obs.sublibrary.map({v:i+1 for i,v in enumerate(LIBS)}).astype(int)
-    a.write_h5ad(dest/'combined.h5ad')
+    write_h5ad(a,dest/'combined.h5ad')
     # Rescue only an actually observed guide in the same resolved construct.
     units=pd.read_csv(dest/'pair_units.csv.gz',keep_default_na=False)
     if 'structure_status' in units: units=units[units.structure_status.eq('concordant')]
@@ -199,7 +232,7 @@ def methods(core, task):
                         if not subset.n_vars or not subset.n_obs: continue
                         if lib: subset.obs['batch']=1
                         folder=raw/name/f'{lib or "all"}_{pos or "all"}'; folder.mkdir(parents=True)
-                        inp=folder/'input.h5ad'; subset.write_h5ad(inp)
+                        inp=folder/'input.h5ad'; write_h5ad(subset,inp)
                         kwargs=dict(options)
                         if family not in ['umi']: kwargs['UMI_threshold']=1
                         if family in ['poisson','negative_binomial','binomial']:

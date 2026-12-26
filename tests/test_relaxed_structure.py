@@ -1,5 +1,6 @@
 """Shared recovery policy, compact provenance, and safe guide-only restarts."""
 import copy
+import importlib.util
 import json
 import subprocess
 import sys
@@ -15,10 +16,34 @@ from scripts import relaxed_structure as shared
 from scripts.grna_recovery import settings, fingerprint
 from scripts.guide_design import reverse_complement
 from scripts.validate_step1c_manifests import validate as validate_step1c
-from scripts.gex_alignment import settings_identity, guide_restart_compatible
+# These configs have no native layout: the v2 (legacy) identity rule applies,
+# named explicitly (gex_alignment keeps the one-argument form as an alias).
+from scripts.gex_alignment import (legacy_settings_identity as settings_identity,
+                                   legacy_guide_restart_compatible as guide_restart_compatible)
 from scripts.grna_restart import write_anndata
 from scripts.uger_resources import pipeline
-from test_guide_design import configuration, reference, sequence, STEP3, STEP4, STEP1C, STEP5
+from scripts.guide_design import compile_design
+# Sibling test module: tests.<name> under dotted targets (cluster runs),
+# the bare name under discover -s tests (workstation).
+try:
+    from tests.test_guide_design import (configuration, reference, sequence, STEP3, STEP4,
+                                         STEP1C, STEP5)
+except ModuleNotFoundError as error:
+    if error.name not in ('tests', 'tests.test_guide_design'):
+        raise
+    from test_guide_design import configuration, reference, sequence, STEP3, STEP4, STEP1C, STEP5
+
+
+# Step 4 takes the per-cell sample from the barcode layout (DESIGN.md
+# section 9); these configs have none, so direct Step 4 calls pass it.
+SAMPLES = {'L1': lambda key: 'sample', 'L2': lambda key: 'sample'}
+
+# The relaxed-structure matcher (grna_recovery) needs edlib and the restart
+# test needs anndata; both run on the cluster (splitpipe env).
+NEEDS_EDLIB = unittest.skipUnless(importlib.util.find_spec('edlib'),
+                                  'needs edlib (grna_recovery); runs on the cluster')
+NEEDS_ANNDATA = unittest.skipUnless(importlib.util.find_spec('anndata'),
+                                    'needs anndata; runs on the cluster')
 
 
 class SharedRecoveryTests(unittest.TestCase):
@@ -45,6 +70,7 @@ class SharedRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 settings(cfg)
 
+    @NEEDS_EDLIB
     def test_auto_shares_validated_orientation_and_rejects_conflicts(self):
         cfg = configuration()
         cfg['grna_structure']['relaxed_structure'] = 'auto'
@@ -67,6 +93,9 @@ class SharedRecoveryTests(unittest.TestCase):
                 policy = shared.build(cfg,ref,{},lambda worker:None,lambda rows:([],[],{}),STEP3.find_tso)
             self.assertEqual(policy['effective']['max_loss'],2)
             self.assertEqual(policy['libraries'],['L1','L2'])
+            # The frozen policy records grna_matching.compat (B2C 4.2).
+            self.assertIn(shared.COMPAT_KEY, policy)
+            self.assertIsNone(policy[shared.COMPAT_KEY])
             oriented = {row['grna_name']:row['ibar_seq'] for row in policy['design_contract']['rows']}
             self.assertEqual(oriented['g1'],reverse_complement(ref.iloc[0].ibar_seq))
             self.assertEqual(shared.load(cfg,ref)['fingerprint'],policy['fingerprint'])
@@ -90,7 +119,7 @@ class SharedRecoveryTests(unittest.TestCase):
                     '--library',name,'--n_processes','1'],capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             product = STEP4._stream_assignment_product(cfg,str(root),'dedicated','gex_grna_identity',
-                True,1,1,1,ref,[])
+                True,1,1,1,ref,[],sample_resolvers_by_library=SAMPLES)
             self.assertEqual(set(product['assignment'].pair_id),{'pair1'})
             self.assertEqual(set(product['assignment'].detection_status),{'complete'})
             conflict = dict(orientation={1:'as_reference',2:'as_reference'})
@@ -98,6 +127,7 @@ class SharedRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'Sublibraries disagree'):
                     shared.build(cfg,ref,{},lambda worker:None,lambda rows:([],[],{}),STEP3.find_tso)
 
+    @NEEDS_EDLIB
     def test_cli_shared_policy_compact_correction_and_stale_inputs(self):
         cfg = configuration()
         cfg['gex_decontamination'] = dict(step1c=dict(enabled=True, output_namespace='captured_guides'))
@@ -176,7 +206,8 @@ class SharedRecoveryTests(unittest.TestCase):
                                          '--library',lib,'--n_processes','1'],capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             product = STEP4._stream_assignment_product(cfg,str(root),'combined','captured_guides',
-                                                       True,1,1,1,table,[])
+                                                       True,1,1,1,table,[],
+                                                       sample_resolvers_by_library=SAMPLES)
             directory = STEP4._write_assignment_product(product,str(root),'captured_guides')
             shared.validate_assignment(cfg,directory,'combined',frozen)
             self.assertEqual(product['deduped'].read_count.sum(),8)
@@ -189,6 +220,59 @@ class SharedRecoveryTests(unittest.TestCase):
                 handle.write('\n')
             with self.assertRaisesRegex(ValueError, 'input changed'):
                 shared.load(cfg, table)
+
+    def test_build_records_grna_matching_compat(self):
+        cfg = configuration()
+        cfg['grna_structure']['relaxed_structure'] = 'auto'
+        ref = reference('TGACTAG')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg['paths'] = dict(output_dir=tmp)
+            (root/'grna_barcodes').mkdir()
+            raw = sequence(ref.iloc[0], cfg)
+            pd.DataFrame([dict(read_id='r', bc_wells='cell', bc_bci='bci', umi='ACGT',
+                               r1_seq=raw, r1_qual='I'*len(raw))]).to_csv(
+                root/'grna_barcodes/L1_barcodes.tsv', sep='\t', index=False)
+            orientation = dict(orientation={1: 'as_reference', 2: 'as_reference'})
+            report = dict(preflight=dict(settings=[dict(policy=dict(max_loss=2, min_retained=18, max_tso_shift=2),
+                                                        passed=True, discovery_identified_families=10)]))
+            with patch.object(shared, 'check_design', return_value=(orientation, {})), \
+                 patch.object(shared.recovery, 'preflight', return_value=report):
+                policy = shared.build(cfg, ref, {}, lambda worker: None, lambda rows: ([], [], {}), STEP3.find_tso)
+            self.assertIn(shared.COMPAT_KEY, policy)
+            self.assertIsNone(policy[shared.COMPAT_KEY])
+            self.assertEqual(shared.load(cfg, ref)['fingerprint'], policy['fingerprint'])
+
+    def test_policy_carries_grna_matching_compat(self):
+        cfg = configuration()
+        cfg['guide_design']['enabled'] = False
+        cfg['grna_structure'].pop('ibar_lengths_by_position')
+        cfg['grna_structure'].update(ibar_length=7, relaxed_structure=True)
+        ref = reference('TGACTAG')
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg['paths'] = dict(output_dir=tmp)
+            body = dict(schema_version=2, input_design_fingerprint=compile_design(ref, cfg)['fingerprint'])
+            for stored, configured, accepted in [(None, None, True), ('v2_1', 'v2_1', True),
+                                                 ('v2_1', None, False), (None, 'v2_1', False)]:
+                with self.subTest(stored=stored, configured=configured):
+                    policy = dict(body, **{shared.COMPAT_KEY: stored})
+                    policy['fingerprint'] = fingerprint(policy)
+                    shared.atomic_json(shared.policy_path(cfg), policy)
+                    cfg['grna_matching'].pop('compat', None)
+                    if configured:
+                        cfg['grna_matching']['compat'] = configured
+                    if accepted:
+                        shared.check_compat(policy, cfg)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'frozen under grna_matching.compat'):
+                            shared.load(cfg, ref)
+            # A policy made before compat was recorded is refused as well.
+            cfg['grna_matching'].pop('compat', None)
+            policy = dict(body)
+            policy['fingerprint'] = fingerprint(policy)
+            shared.atomic_json(shared.policy_path(cfg), policy)
+            with self.assertRaisesRegex(ValueError, 'does not record grna_matching.compat'):
+                shared.load(cfg, ref)
 
     def test_compact_provenance_uses_joint_umi_clusters(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,6 +288,7 @@ class SharedRecoveryTests(unittest.TestCase):
             counts, _ = STEP4.stream_library_umi_dedup_sources(paths, 'L', 'sample', None,
                               ['bc_wells', 'grna_name', 'target_gene'], min_reads_per_umi=2)
             self.assertEqual(counts.umi_count.sum(), 1)
+            self.assertEqual(counts.umi_count_r2.sum(), 1)  # the pooled UMI has two reads
             self.assertEqual(counts.read_count.sum(), 2)
             detail = json.loads(counts.iloc[0].structure_correction)
             self.assertEqual(detail['recovery_umi_mixed'], 1)
@@ -231,6 +316,7 @@ class SharedRecoveryTests(unittest.TestCase):
         cfg['libraries'].append(dict(sublibrary_name='L2'))
         self.assertFalse(guide_restart_compatible(old, cfg))
 
+    @NEEDS_ANNDATA
     def test_restart_keeps_old_annotations_and_compact_metadata(self):
         import anndata as ad
         import numpy as np

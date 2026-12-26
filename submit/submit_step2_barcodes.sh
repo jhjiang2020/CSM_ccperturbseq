@@ -67,6 +67,39 @@ echo "  Job:        ${JOB_ID}.${SGE_TASK_ID}"
 echo "  Sublibrary: ${LIB_NAME}"
 echo "=========================================="
 
+# --- GEX Step 1a calibration (DESIGN.md section 8, check A8b) ---
+# With barcode_extraction.require_step1a_contract (default true) and a native
+# Step 1a directory, Step 2 compares its calibration triples with the GEX
+# calibration table process/barcode_calibration.tsv.gz. A native directory
+# without that table is an incomplete Step 1a: stop here instead of letting the
+# cross-arm check be skipped. A Parse-made (legacy) Step 1a has no such table.
+(cd "${PROJECT_DIR}" && python3 - "${CONFIG}" "${LIB_NAME}" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+from scripts.barcode_contract import resolve_step1a_process_dir
+
+config_path, library = Path(sys.argv[1]), sys.argv[2]
+cfg = yaml.safe_load(config_path.read_text()) or {}
+extraction = cfg.get("barcode_extraction") or {}
+if extraction.get("require_step1a_contract", True) is False:
+    print("Step 1a contract check: off (barcode_extraction.require_step1a_contract: false)")
+    sys.exit(0)
+process = resolve_step1a_process_dir({**cfg, "barcode_extraction": extraction}, config_path, library)
+if not (process / "run_definition.json").is_file():
+    print(f"Step 1a calibration: {process} is not a native Step 1a directory; Step 2 checks its contract")
+    sys.exit(0)
+calibration = process / "barcode_calibration.tsv.gz"
+if not calibration.is_file():
+    sys.exit(f"ERROR: {calibration} is missing although {process / 'run_definition.json'} exists: "
+             f"GEX Step 1a of {library} did not finish (barcode_extraction.step1a_process_template); "
+             "rerun Step 1a before Step 2")
+print(f"Step 1a calibration: {calibration}")
+PY
+)
+
 # --- Run ---
 python "${SCRIPTS_DIR}/02_extract_grna_barcodes.py" \
     --config "${CONFIG}" \

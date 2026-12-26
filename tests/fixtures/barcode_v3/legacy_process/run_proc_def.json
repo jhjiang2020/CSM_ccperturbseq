@@ -1,0 +1,101 @@
+{
+ "header": {
+  "description": "run process info",
+  "version": "split-pipe v1.6.4",
+  "ver_number": "1.6.4",
+  "date": "2026-02-19"
+ },
+ "run": {
+  "use_case": "normal",
+  "mode": "all",
+  "run_name": "gex_C1"
+ },
+ "chemistry": {
+  "name": 3
+ },
+ "kit": {
+  "kit_name": "WT"
+ },
+ "sample": {
+  "number_samples": 1,
+  "samples": [
+   {
+    "name": "Control",
+    "wspec": "A1-B12",
+    "num_bc_rounds": 1,
+    "plate_dims": [
+     [
+      4,
+      12
+     ]
+    ],
+    "num_wells": [
+     24
+    ],
+    "well_list": [
+     [
+      "A1",
+      "A2",
+      "A3",
+      "A4",
+      "A5",
+      "A6",
+      "A7",
+      "A8",
+      "A9",
+      "A10",
+      "A11",
+      "A12",
+      "B1",
+      "B2",
+      "B3",
+      "B4",
+      "B5",
+      "B6",
+      "B7",
+      "B8",
+      "B9",
+      "B10",
+      "B11",
+      "B12"
+     ]
+    ],
+    "meta": false
+   }
+  ]
+ },
+ "barcode": {
+  "bc_round_set": [
+   [
+    "bc1",
+    "n141_R1_v3_8",
+    " 96 barcodes,  48 wells; rows A-D, cols 1-12 (Original count 141)"
+   ],
+   [
+    "bc2",
+    "v1",
+    " 96 barcodes,  96 wells; rows A-H, cols 1-12"
+   ],
+   [
+    "bc3",
+    "R3_v3",
+    " 96 barcodes,  96 wells; rows A-H, cols 1-12"
+   ]
+  ],
+  "plate_dims": [
+   [
+    4,
+    12
+   ],
+   [
+    8,
+    12
+   ],
+   [
+    8,
+    12
+   ]
+  ],
+  "sample_bc_rounds": 1
+ }
+}

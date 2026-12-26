@@ -25,7 +25,11 @@ LIBRARIES="${CSM_UMI_LIBRARIES:-${PROJECT_DIR}/config/gex_rrna_protocol_test/umi
 UMI_ROOT="${CSM_UMI_ROOT:-${PROJECT_DIR}/output/gex_umi_saturation}"
 ASSET_DIR="${CSM_UMI_ASSET_DIR:-${PROJECT_DIR}/docs/assets/gex_umi_saturation}"
 REPORT_PATH="${CSM_UMI_REPORT_PATH:-${PROJECT_DIR}/docs/GEX_UMI_SATURATION_REPORT.md}"
-SAMPLE_WELLS="${CSM_UMI_SAMPLE_WELLS:-A1-B12}"
+# Every library is decoded with one barcode layout: that of this config library
+# (libraries[].sublibrary_name of CONFIG). Its sample wells come from the
+# config (barcode_layout block or the legacy splitpipe.sample_wells, A1-B12 in
+# the default config), so the decode is identical across the comparison.
+LAYOUT_LIBRARY="${CSM_UMI_LAYOUT_LIBRARY:-GEX_5C}"
 MATCHED_DEPTH="${CSM_UMI_MATCHED_DEPTH:-500000}"
 PROJECTION_DEPTH="${CSM_UMI_PROJECTION_DEPTH:-450000000}"
 # Contiguity control: recount this pilot library from a block starting deep
@@ -120,7 +124,7 @@ run_stage() {
                 --library "${library}" \
                 --fastq-manifest "${manifest}" \
                 --output-dir "${UMI_ROOT}" \
-                --sample-wells "${SAMPLE_WELLS}" \
+                --layout-library "${LAYOUT_LIBRARY}" \
                 --platform "${platform}" \
                 --cohort "${cohort}" \
                 --record-start "${record_start}" \
@@ -147,7 +151,7 @@ run_stage() {
                 --library "${CONTROL_LABEL}" \
                 --fastq-manifest "${manifest}" \
                 --output-dir "${UMI_ROOT}" \
-                --sample-wells "${SAMPLE_WELLS}" \
+                --layout-library "${LAYOUT_LIBRARY}" \
                 --platform NovaSeq \
                 --cohort contiguity_control \
                 --record-start "${CONTROL_OFFSET}" \
@@ -192,7 +196,7 @@ uger_init() {
 common_qsub_vars() {
     # Comma-free values only: qsub -v takes a comma-separated list.
     printf '%s' \
-        "CSM_PROJECT_DIR=${PROJECT_DIR},CSM_RESOURCE_CONFIG=${CSM_RESOURCE_CONFIG:-},CSM_UMI_CONFIG=${CONFIG},CSM_UMI_LIBRARIES=${LIBRARIES},CSM_UMI_ROOT=${UMI_ROOT},CSM_UMI_ASSET_DIR=${ASSET_DIR},CSM_UMI_REPORT_PATH=${REPORT_PATH},CSM_UMI_SAMPLE_WELLS=${SAMPLE_WELLS},CSM_UMI_MATCHED_DEPTH=${MATCHED_DEPTH},CSM_UMI_PROJECTION_DEPTH=${PROJECTION_DEPTH},CSM_UMI_CONTROL_LIBRARY=${CONTROL_LIBRARY},CSM_UMI_CONTROL_OFFSET=${CONTROL_OFFSET},CSM_UMI_CONTROL_LIMIT=${CONTROL_LIMIT},CSM_UMI_CONTROL_LABEL=${CONTROL_LABEL},CSM_UMI_LOG_DIR=${LOG_DIR}"
+        "CSM_PROJECT_DIR=${PROJECT_DIR},CSM_RESOURCE_CONFIG=${CSM_RESOURCE_CONFIG:-},CSM_UMI_CONFIG=${CONFIG},CSM_UMI_LIBRARIES=${LIBRARIES},CSM_UMI_ROOT=${UMI_ROOT},CSM_UMI_ASSET_DIR=${ASSET_DIR},CSM_UMI_REPORT_PATH=${REPORT_PATH},CSM_UMI_LAYOUT_LIBRARY=${LAYOUT_LIBRARY},CSM_UMI_MATCHED_DEPTH=${MATCHED_DEPTH},CSM_UMI_PROJECTION_DEPTH=${PROJECTION_DEPTH},CSM_UMI_CONTROL_LIBRARY=${CONTROL_LIBRARY},CSM_UMI_CONTROL_OFFSET=${CONTROL_OFFSET},CSM_UMI_CONTROL_LIMIT=${CONTROL_LIMIT},CSM_UMI_CONTROL_LABEL=${CONTROL_LABEL},CSM_UMI_LOG_DIR=${LOG_DIR}"
 }
 
 submit_all() {

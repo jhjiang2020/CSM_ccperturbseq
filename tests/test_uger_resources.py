@@ -1,3 +1,4 @@
+import os
 import tempfile
 import subprocess
 import unittest
@@ -288,6 +289,7 @@ class UnifiedUgerResourcesTest(unittest.TestCase):
             'step1c': 'step1c_gex_grna_array', 'step1c_aggregate': 'step1c_gex_grna_aggregate',
             'step2': 'step2_barcodes', 'step3': 'step3_match', 'step4': 'step4_assign',
             'step5': 'step5_anndata', 'kallisto_reference': 'kallisto_reference',
+            'barcode_detect': 'barcode_detect', 'build_gex_reference': 'build_gex_reference',
             'kallisto_benchmark': 'kallisto_benchmark', 'q1': 'q1_guideseq',
             'shared_kallisto_environment': 'shared_kallisto_environment'}
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,6 +303,150 @@ class UnifiedUgerResourcesTest(unittest.TestCase):
                     self.assertEqual(float(re.search(r'^#\$ -l h_vmem=(\d+)G', text, re.M)[1]), r.memory_per_slot_gb)
                     hours, minutes, seconds = map(int, re.search(r'^#\$ -l h_rt=([\d:]+)', text, re.M)[1].split(':'))
                     self.assertEqual(hours + minutes/60 + seconds/3600, r.runtime_hours)
+
+
+    def test_native_arm_profiles(self):
+        from scripts.uger_resources import load_resources
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.config(Path(tmp), {})
+            detect = load_resources(path, 'barcode_detect')
+            reference = load_resources(path, 'build_gex_reference')
+            custom = load_resources(self.config(Path(tmp), {'uger': {'barcode_detect': {'runtime_hours': 4}}}),
+                                    'barcode_detect')
+        self.assertEqual((detect.slots, detect.h_vmem, detect.h_rt, detect.os), (4, '4G', '02:00:00', 'RedHat8'))
+        self.assertEqual((reference.slots, reference.h_vmem, reference.h_rt, reference.os),
+                         (16, '8G', '12:00:00', 'RedHat8'))
+        self.assertEqual(custom.h_rt, '04:00:00')
+        self.assertIn('os=RedHat8', detect.qsub_args())
+        text = (ROOT / 'submit/submit_barcode_detect.sh').read_text()
+        self.assertRegex(text, r'(?m)^#\$ -l os=RedHat8\s*$')
+        self.assertIn('--submit-profile barcode_detect', text)
+
+    def test_barcode_detect_submission_keeps_worker_arguments(self):
+        from scripts.uger_resources import resolve_command
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.config(Path(tmp), {})
+            command, resources = resolve_command(path, 'barcode_detect', [
+                '-N', 'csm_barcode_detect', 'submit/submit_barcode_detect.sh',
+                '--library', 'C1', '--arm', 'gex'])
+        self.assertEqual(command[-5:], ['submit/submit_barcode_detect.sh', '--library', 'C1', '--arm', 'gex'])
+        self.assertIn('linear:4', command)
+        self.assertIn('h_vmem=4G,h_rt=02:00:00', command)
+
+    def _pipeline_commands(self, root, steps, flags):
+        from unittest.mock import patch
+        from scripts.uger_resources import pipeline
+        path = self.config(root, {'paths': {'project_dir': str(root), 'log_dir': str(root / 'logs')},
+                                  'libraries': [{'sublibrary_name': 'L'}],
+                                  'gex_decontamination': {'step1c': {'enabled': True}}})
+        with patch('scripts.uger_resources.submit', side_effect=[str(i) for i in range(100, 110)]) as submit:
+            pipeline(path, steps, False, step_flags=flags)
+        return {call.args[1]: call.args[2] for call in submit.call_args_list}
+
+    @staticmethod
+    def _environment(options):
+        return options[options.index('-v') + 1]
+
+    def test_step_flags_reach_only_their_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = self._pipeline_commands(Path(tmp), 'all', [])
+            for options in plain.values():
+                self.assertNotRegex(self._environment(options), 'CSM_LEGACY_STEP|CSM_ALLOW_MISSING')
+            flagged = self._pipeline_commands(Path(tmp), 'all',
+                                              ['legacy_step3', 'allow_missing_library', 'legacy_step4'])
+        expected = {
+            'step3': {'CSM_ALLOW_MISSING_LIBRARY=true'},
+            'step4': {'CSM_LEGACY_STEP3=true', 'CSM_ALLOW_MISSING_LIBRARY=true'},
+            'step1c_aggregate': {'CSM_LEGACY_STEP3=true', 'CSM_ALLOW_MISSING_LIBRARY=true'},
+            'step5': {'CSM_LEGACY_STEP4=true'},
+        }
+        for profile, options in flagged.items():
+            with self.subTest(profile=profile):
+                variables = {item for item in self._environment(options).split(',')
+                             if item.startswith(('CSM_LEGACY', 'CSM_ALLOW'))}
+                self.assertEqual(variables, expected.get(profile, set()))
+        # The hold_jid chain is unchanged by the flags.
+        for profile in plain:
+            self.assertEqual('-hold_jid' in plain[profile], '-hold_jid' in flagged[profile])
+
+    def test_step_flag_outside_the_selected_steps_is_an_error(self):
+        from unittest.mock import patch
+        from scripts.uger_resources import pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = self.config(root, {'paths': {'project_dir': str(root)},
+                                      'libraries': [{'sublibrary_name': 'L'}]})
+            with patch('scripts.uger_resources.submit') as submit:
+                with self.assertRaisesRegex(ValueError, '--legacy-step4 applies to Step 5'):
+                    pipeline(path, '1,2', False, step_flags=['legacy_step4'])
+                with self.assertRaisesRegex(ValueError, 'Unknown step flag'):
+                    pipeline(path, 'all', False, step_flags=['legacy_step9'])
+                submit.assert_not_called()
+
+    def test_submit_pipeline_passes_flags_to_the_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = self.config(root, {'paths': {'project_dir': str(ROOT), 'log_dir': str(root / 'logs')},
+                                      'libraries': [{'sublibrary_name': 'L1'}]})
+            result = subprocess.run(['bash', str(ROOT / 'submit/submit_pipeline.sh'), '--config', str(path),
+                                     '--step', '4,5', '--legacy-step3', '--legacy-step4', '--dry-run'],
+                                    check=True, capture_output=True, text=True)
+        step4 = next(line for line in result.stdout.splitlines() if 'submit_step4_assign.sh' in line)
+        step5 = next(line for line in result.stdout.splitlines() if 'submit_step5_anndata.sh' in line)
+        self.assertIn('CSM_LEGACY_STEP3=true', step4)
+        self.assertNotIn('CSM_LEGACY_STEP4', step4)
+        self.assertIn('CSM_LEGACY_STEP4=true', step5)
+        self.assertIn('-hold_jid csm_step4_assign', step5)
+
+
+class WorkerFlagPassThroughTest(unittest.TestCase):
+    """The optional worker flags reach the step scripts only when given."""
+
+    SCRIPTS = {
+        'submit_step3_match.sh': ['--allow-missing-library'],
+        'submit_step4_assign.sh': ['--legacy-step3', '--allow-missing-library'],
+        'submit_step5_anndata.sh': ['--legacy-step4'],
+        'submit_step1c_gex_grna_aggregate.sh': ['--legacy-step3', '--allow-missing-library'],
+    }
+
+    def flag_block(self, name):
+        text = (ROOT / 'submit' / name).read_text()
+        start = text.index('STEP_FLAGS=()')
+        end = text.index('if [[ ${#STEP_FLAGS[@]} -gt 0 ]]')
+        return text[start:end]
+
+    def run_block(self, name, arguments, environment):
+        script = ('set -euo pipefail\n' + self.flag_block(name)
+                  + 'printf "%s\\n" ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}\n')
+        env = {key: value for key, value in os.environ.items() if not key.startswith('CSM_')}
+        env.update(environment)
+        return subprocess.run(['bash', '-c', script, 'worker', *arguments], env=env,
+                              capture_output=True, text=True)
+
+    def test_flags_from_arguments_and_environment(self):
+        variables = {'--legacy-step3': 'CSM_LEGACY_STEP3', '--allow-missing-library': 'CSM_ALLOW_MISSING_LIBRARY',
+                     '--legacy-step4': 'CSM_LEGACY_STEP4'}
+        for name, flags in self.SCRIPTS.items():
+            with self.subTest(script=name):
+                text = (ROOT / 'submit' / name).read_text()
+                self.assertIn('${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}', text.split('# --- Run ---')[-1]
+                              if '# --- Run ---' in text else text)
+                none = self.run_block(name, [], {})
+                self.assertEqual((none.returncode, none.stdout.strip()), (0, ''))
+                both = self.run_block(name, flags, {variables[flag]: 'true' for flag in flags})
+                self.assertEqual(both.returncode, 0, both.stderr)
+                self.assertEqual(both.stdout.split(), flags)
+                bad = self.run_block(name, ['--unknown'], {})
+                self.assertEqual(bad.returncode, 2)
+                self.assertIn('unsupported argument --unknown', bad.stderr)
+                wrong = self.run_block(name, [], {variables[flags[0]]: 'yes'})
+                self.assertEqual(wrong.returncode, 2)
+
+    def test_step2_checks_the_gex_calibration_of_a_native_step1a(self):
+        text = (ROOT / 'submit/submit_step2_barcodes.sh').read_text()
+        self.assertIn('barcode_calibration.tsv.gz', text)
+        self.assertIn('resolve_step1a_process_dir', text)
+        self.assertLess(text.index('barcode_calibration.tsv.gz'), text.index('02_extract_grna_barcodes.py'))
 
 
 if __name__ == "__main__":

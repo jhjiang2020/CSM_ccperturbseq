@@ -21,12 +21,14 @@ from scripts.qc_gex_grna_contamination import (
     HyperLogLog,
     PilotBarcodeCorrector,
     aggregate,
+    audit_guide_assignment_impact,
     benchmark_library,
     cluster_bootstrap_ratio_interval,
     collapse_umi_payloads,
     find_tso,
     filter_library,
     iter_fastq_pairs,
+    make_barcode_corrector,
     parse_alignment_truth_qname,
     paired_cluster_bootstrap_change,
     splitpipe_processed_record,
@@ -35,10 +37,18 @@ from scripts.qc_gex_grna_contamination import (
     _cross_source_overlap,
     _production_assignment_sets,
 )
-from tests.release_test_helpers import (
-    artifact_semantic_digests,
-    benchmark_artifact_digests,
-)
+try:
+    from tests.release_test_helpers import (
+        artifact_semantic_digests,
+        benchmark_artifact_digests,
+    )
+except ModuleNotFoundError as error:  # workstation: a foreign `tests` package
+    if error.name not in ("tests", "tests.release_test_helpers"):
+        raise
+    from release_test_helpers import (
+        artifact_semantic_digests,
+        benchmark_artifact_digests,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +68,54 @@ def write_fastq(path, records):
 
 def count_fastq(path):
     return sum(1 for _ in iter_fastq_pairs(str(path)))
+
+
+V3_R2_LINKER_1 = "ATGAGGGGTCAG"
+V3_R2_LINKER_2 = "TCCAACCACCTC"
+
+
+def v3_r2(umi, bc3, bc2, bc1):
+    """A v3 barcode read: UMI, Round 3, linker, Round 2, linker, Round 1."""
+    return umi + bc3 + V3_R2_LINKER_1 + bc2 + V3_R2_LINKER_2 + bc1
+
+
+def write_legacy_process(folder, rounds, library="L1", wells=("A1",)):
+    """A Parse-made Step 1a process directory (barcode_data.csv, run_proc_def.json).
+
+    ``rounds`` maps a round to ``[(bci, well, sequence), ...]``.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for rnd in (1, 2, 3):
+        rows.append(f"# Round {rnd} round{rnd}set")
+        for bci, well, sequence in rounds[rnd]:
+            wind = (ord(well[0]) - ord("A")) * 12 + int(well[1:])
+            stype = "T" if rnd == 1 else "L"
+            rows.append(f"{bci},{sequence},u{rnd}_{bci},{well},1,{stype},{wind},{rnd}")
+    text = "\n".join(
+        ["# barcode data; Kit TEST; Chemistry v3", rows[0],
+         "bci,sequence,uid,well,plate,stype,wind,bc_round"] + rows[1:]
+    )
+    (folder / "barcode_data.csv").write_text(text + "\n", encoding="ascii")
+    run = {
+        "run": {"run_name": f"gex_{library}"},
+        "chemistry": {"name": 3},
+        "kit": {"kit_name": "TEST"},
+        "sample": {"samples": [{"name": "S1", "well_list": [list(wells)], "meta": False}]},
+    }
+    (folder / "run_proc_def.json").write_text(json.dumps(run), encoding="utf-8")
+    return folder
+
+
+def legacy_layout_config(**extra):
+    """Legacy layout keys for one library L1 with sample S1 in Round-1 well A1."""
+    cfg = {
+        "splitpipe": {"kit": "WT", "chemistry": "v3", "sample_wells": "A1"},
+        "libraries": [{"sublibrary_name": "L1", "sample_name": "S1"}],
+        "barcode_decoding": {"gex": {"calibration": {"first_record": 0, "n_records": 10}}},
+    }
+    cfg.update(extra)
+    return cfg
 
 
 class GuideModelTest(unittest.TestCase):
@@ -97,7 +155,7 @@ class GuideModelTest(unittest.TestCase):
 
     def test_step1a_evidence_matches_qc_decoder_without_full_rescan(self):
         class FakeCorrector:
-            def call(self, sequence):
+            def call(self, sequence, cdna_length=None, quality=None):
                 if sequence.startswith("A"):
                     return BarcodeCall(
                         True,
@@ -366,6 +424,346 @@ class UtilityTest(unittest.TestCase):
         self.assertEqual(call.barcode_indices, "114_92_20")
         self.assertEqual(call.max_distance, 2)
 
+    def test_native_corrector_follows_the_shared_decoder(self):
+        rounds = {
+            1: [(1, "A1", "AAAAAAAA"), (2, "A2", "CCCCCCCC")],
+            2: [(1, "A1", "GGGGGGGG"), (2, "A2", "TTTTTTTT")],
+            3: [(1, "A1", "ACACACAC"), (2, "A2", "TGTGTGTG")],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process = write_legacy_process(root / "out" / "gex_L1" / "process", rounds)
+            perfect = v3_r2("ACGTACGTAC", "ACACACAC", "GGGGGGGG", "AAAAAAAA")
+            other = v3_r2("ACGTACGTAC", "TGTGTGTG", "TTTTTTTT", "CCCCCCCC")
+            # Calibration: 20 reads of one triple and 5 of another; the
+            # threshold is max(5, count at the 0.92 rank) = 5.
+            write_fastq(
+                root / "R2.fastq.gz",
+                [(f"r{i}", perfect if i < 20 else other) for i in range(25)],
+            )
+            cfg = legacy_layout_config(paths={"output_dir": str(root / "out")})
+            cfg["barcode_decoding"]["gex"]["calibration"]["n_records"] = 25
+            corrector = make_barcode_corrector(
+                cfg, str(root / "config.yaml"), "L1", [str(root / "R2.fastq.gz")]
+            )
+            self.assertEqual(corrector.layout.library, "L1")
+            self.assertTrue(str(corrector.calibration_source).endswith("R2.fastq.gz"))
+            self.assertEqual(
+                dict(corrector.perfect_combination_counts),
+                {("AAAAAAAA", "GGGGGGGG", "ACACACAC"): 20,
+                 ("CCCCCCCC", "TTTTTTTT", "TGTGTGTG"): 5},
+            )
+            self.assertEqual(corrector.perfect_count_threshold, 5)
+            exact = corrector.call(perfect, 100)
+            self.assertTrue(exact.valid)
+            self.assertEqual((exact.cell, exact.barcode_indices), ("01_01_01", "1_1_1"))
+            self.assertEqual((exact.umi, exact.max_distance), ("ACGTACGTAC", 0))
+            # One substitution in Round 1: the supported triple rescues it.
+            corrected = corrector.call(v3_r2("ACGTACGTAC", "ACACACAC", "GGGGGGGG", "AAAAAAAT"))
+            self.assertTrue(corrected.valid)
+            self.assertEqual((corrected.cell, corrected.max_distance), ("01_01_01", 1))
+            # An unsupported triple is below the calibration threshold.
+            unsupported = corrector.call(v3_r2("ACGTACGTAC", "TGTGTGTG", "TTTTTTTT", "CCCCCCCT"))
+            self.assertFalse(unsupported.valid)
+            self.assertEqual(unsupported.max_distance, 1)
+            # The cDNA length gate of barcode_decoding.gex applies when given.
+            self.assertFalse(corrector.call(perfect, 10).valid)
+            self.assertFalse(corrector.call(perfect[:40], 100).valid)
+            summary = corrector.summary()
+            self.assertEqual(summary["perfect_combination_sample_count"], 25)
+            self.assertEqual(summary["maximum_barcode_mismatches"], 2)
+            strict = make_barcode_corrector(
+                cfg, str(root / "config.yaml"), "L1", [str(root / "R2.fastq.gz")],
+                max_distance=0,
+            )
+            self.assertFalse(
+                strict.call(v3_r2("ACGTACGTAC", "ACACACAC", "GGGGGGGG", "AAAAAAAT")).valid
+            )
+            with self.assertRaises(FileNotFoundError) as caught:
+                make_barcode_corrector(cfg, str(root / "config.yaml"), "L2", [])
+            self.assertIn("process_dir_template", str(caught.exception))
+            self.assertTrue(process.is_dir())
+
+    def test_native_corrector_reads_native_profile_and_calibration(self):
+        import importlib
+        barcode_decoder = importlib.import_module("scripts.barcode_decoder")
+        rounds = {
+            1: [(1, "A1", "AAAAAAAA")],
+            2: [(1, "A1", "GGGGGGGG")],
+            3: [(1, "A1", "ACACACAC")],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process = write_legacy_process(root / "out" / "gex_L1" / "process", rounds)
+            perfect = v3_r2("ACGTACGTAC", "ACACACAC", "GGGGGGGG", "AAAAAAAA")
+            write_fastq(root / "R2.fastq.gz", [(f"r{i}", perfect) for i in range(10)])
+            cfg = legacy_layout_config(paths={"output_dir": str(root / "out")})
+            legacy = make_barcode_corrector(
+                cfg, str(root / "config.yaml"), "L1", [str(root / "R2.fastq.gz")]
+            )
+            # Turn the directory into a native one: run definition with the
+            # recorded profile (cDNA gate 60) and a written calibration.
+            native_layout = legacy.layout
+            object.__setattr__(native_layout, "legacy", False)
+            profile = dict(legacy.profile.to_dict(), min_cdna_length=60)
+            payload = {"decoder": {"profile": profile}}
+            barcode_layout = importlib.import_module("scripts.barcode_layout")
+            calibration = barcode_decoder.Calibration(
+                counts={("AAAAAAAA", "GGGGGGGG", "ACACACAC"): 99}, threshold=7,
+                n_sampled=100, n_perfect=99, window_used="primary", first_record=0,
+                round_exact=(100, 100, 100), round_q30=(1.0, 1.0, 1.0),
+            )
+            barcode_decoder.write_calibration(calibration, str(process / "barcode_calibration.tsv.gz"))
+            (process / "run_proc_def.json").unlink()
+            (process / "run_definition.json").write_text(json.dumps(payload))
+            original = (barcode_layout.layout_from_run_definition,
+                        barcode_layout.read_run_definition)
+            barcode_layout.layout_from_run_definition = lambda folder, cfg=None: native_layout
+            barcode_layout.read_run_definition = lambda folder: payload
+            try:
+                native = make_barcode_corrector(cfg, str(root / "config.yaml"), "L1", [])
+            finally:
+                (barcode_layout.layout_from_run_definition,
+                 barcode_layout.read_run_definition) = original
+            self.assertEqual(native.perfect_count_threshold, 7)
+            self.assertTrue(native.calibration_source.endswith("barcode_calibration.tsv.gz"))
+            self.assertEqual(native.profile.min_cdna_length, 60)
+            self.assertFalse(native.call(perfect, 59).valid)
+            self.assertTrue(native.call(perfect, 60).valid)
+
+    def test_native_corrector_from_a_written_process_directory(self):
+        """A native process directory written by barcode_layout and
+        barcode_decoder (no monkeypatching): the profile and calibration come
+        from it, and the QC decoder calls reads as the Step 1a read path."""
+        import importlib
+        import random
+        barcode_layout = importlib.import_module("scripts.barcode_layout")
+        barcode_decoder = importlib.import_module("scripts.barcode_decoder")
+        pipeline_config = importlib.import_module("scripts.pipeline_config")
+        rng = random.Random(3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {
+                "paths": {
+                    "output_dir": str(root / "out"),
+                    "barcode_set_dirs": [str(ROOT / "references" / "barcode_sets" / "custom")],
+                },
+                "barcode_layout": {
+                    "schema": 1, "read_structure": "v3",
+                    "round1": {"sets": ["csm-B-R1-rank2"]},
+                    "round2": {"sets": ["csm-B-L-rank2"]},
+                    "round3": {"sets": ["csm-B-L-rank3"]},
+                    "samples": {"S1": "A1:A6", "S2": "A7:A12"},
+                },
+                "libraries": [{"sublibrary_name": "L1"}],
+                "barcode_decoding": {"gex": {
+                    "max_distance": 1, "min_cdna_length": 50,
+                    "calibration": {"first_record": 0, "n_records": 400},
+                }},
+            }
+            config_path = str(root / "config.yaml")
+            layout = barcode_layout.load_layout(cfg, config_path, "L1", quiet=True)
+            profile = pipeline_config.decoder_profile(cfg, "gex")
+            whitelist = {rnd: sorted(layout.rounds[rnd].by_sequence) for rnd in (1, 2, 3)}
+            structure = layout.read_structure
+
+            def read(bc1, bc2, bc3, umi="ACGTACGTAC"):
+                sequence = ["A"] * structure.length
+                for (start, end), value in zip(barcode_decoder._windows(structure),
+                                               (umi, bc1, bc2, bc3)):
+                    sequence[start:end] = value
+                return "".join(sequence)
+
+            cells = [tuple(rng.choice(whitelist[rnd]) for rnd in (1, 2, 3)) for _ in range(20)]
+            write_fastq(root / "R2.fastq.gz",
+                        [(f"r{i}", read(*cell)) for i, cell in
+                         enumerate(cell for cell in cells for _ in range(20))])
+            sample = barcode_decoder.read_calibration_sample(
+                [str(root / "R2.fastq.gz")], layout, profile)
+            calibration = barcode_decoder.calibrate(sample, layout, profile)
+            process = root / "out" / "gex_L1" / "process"
+            process.mkdir(parents=True)
+            barcode_layout.write_barcode_data_csv(process, layout)
+            barcode_decoder.write_calibration(
+                calibration, str(process / "barcode_calibration.tsv.gz"))
+            barcode_layout.write_run_definition(
+                process, layout, pipeline_version="3.0.0", arm="gex",
+                decoder_profile=profile, calibration=calibration.summary(),
+                genome_dir="/medpop/rgupta/Jiahao/reference_genome/test",
+                reference_identity="r" * 64,
+                fastq_pairs=[{"r1": str(root / "R1.fastq.gz"), "r2": str(root / "R2.fastq.gz")}],
+                fastq_identity="f" * 64, chunk_pairs=1000,
+                detection={"verdict": "ok", "enabled": True, "on_mismatch": "error",
+                           "overrides": [], "report": "layout_detection.json"},
+                settings_identity="s" * 64,
+            )
+            # The QC config carries no decoding keys: the recorded profile and
+            # calibration of the directory decide.
+            qc_cfg = copy.deepcopy(cfg)
+            del qc_cfg["barcode_decoding"]
+            corrector = make_barcode_corrector(qc_cfg, config_path, "L1", [])
+            self.assertTrue(corrector.calibration_source.endswith("barcode_calibration.tsv.gz"))
+            self.assertEqual(corrector.profile.max_distance, 1)
+            self.assertEqual(corrector.profile.min_cdna_length, 50)
+            self.assertEqual(corrector.perfect_count_threshold, calibration.threshold)
+            step1a = barcode_decoder.BarcodeReadDecoder(
+                layout, barcode_decoder.make_decoder(layout, calibration, profile), profile)
+
+            def mutate(sequence, k):
+                sequence = list(sequence)
+                for index in rng.sample(range(len(sequence)), k):
+                    sequence[index] = rng.choice([b for b in "ACGT" if b != sequence[index]])
+                return "".join(sequence)
+
+            differences = valid = 0
+            for _ in range(3000):
+                cell = rng.choice(cells)
+                sequence = read(mutate(cell[0], rng.choice([0, 0, 1, 2])),
+                                mutate(cell[1], rng.choice([0, 0, 1, 2])),
+                                mutate(cell[2], rng.choice([0, 1])))
+                cdna = rng.choice([30, 49, 50, 80])
+                qc_call = corrector.call(sequence, cdna)
+                result = step1a.decode_read(cdna, sequence)
+                accepted = result.status in ("exact", "corrected")
+                if accepted != qc_call.valid:
+                    differences += 1
+                elif accepted:
+                    valid += 1
+                    rows = [layout.rounds[rnd].by_sequence[value]
+                            for rnd, value in zip((1, 2, 3), result.decision.sequences)]
+                    if (qc_call.cell != "_".join(str(row.windzp) for row in rows)
+                            or qc_call.umi != result.umi):
+                        differences += 1
+            self.assertGreater(valid, 100)
+            self.assertEqual(differences, 0)
+
+    def test_barcode_max_mismatches_only_narrows(self):
+        rounds = {
+            1: [(1, "A1", "AAAAAAAA"), (2, "A2", "CCCCCCCC")],
+            2: [(1, "A1", "GGGGGGGG"), (2, "A2", "TTTTTTTT")],
+            3: [(1, "A1", "ACACACAC"), (2, "A2", "TGTGTGTG")],
+        }
+        key = "gex_grna_contamination_qc.molecule_estimation.barcode_max_mismatches"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_legacy_process(root / "out" / "gex_L1" / "process", rounds)
+            perfect = v3_r2("ACGTACGTAC", "ACACACAC", "GGGGGGGG", "AAAAAAAA")
+            write_fastq(root / "R2.fastq.gz", [(f"r{i}", perfect) for i in range(10)])
+            r2 = [str(root / "R2.fastq.gz")]
+            config_path = str(root / "config.yaml")
+
+            def build(distance, qc_distance=None, **keywords):
+                cfg = legacy_layout_config(paths={"output_dir": str(root / "out")})
+                cfg["barcode_decoding"]["gex"]["max_distance"] = distance
+                if qc_distance is not None:
+                    cfg["gex_grna_contamination_qc"] = {
+                        "molecule_estimation": {"barcode_max_mismatches": qc_distance}}
+                return make_barcode_corrector(cfg, config_path, "L1", r2, **keywords)
+
+            self.assertEqual(build(2, 1).profile.max_distance, 1)
+            self.assertEqual(build(1, 1).profile.max_distance, 1)
+            with self.assertRaises(ValueError) as caught:
+                build(1, 2)
+            self.assertIn(key, str(caught.exception))
+            self.assertIn("barcode_decoding.gex.max_distance", str(caught.exception))
+            # The Step 1a evidence check decodes as Step 1a did.
+            self.assertEqual(build(2, 1, narrow_from_config=False).profile.max_distance, 2)
+            self.assertEqual(build(1, 2, narrow_from_config=False).profile.max_distance, 1)
+            # An explicit argument narrows and never widens.
+            self.assertEqual(build(2, max_distance=1).profile.max_distance, 1)
+            self.assertEqual(build(1, max_distance=2).profile.max_distance, 1)
+
+    def test_guide_impact_compares_dedicated_and_pooled_counts(self):
+        from unittest import mock
+        import scripts.qc_gex_grna_contamination as qc_module
+        columns = ["read_id", "bc_wells", "bc_bci", "umi", "grna_name", "grna_seq",
+                   "ibar_seq", "target_gene", "grna_dist", "ibar_dist", "match_type",
+                   "variant", "grna_len", "pair_id", "target_combo",
+                   "ibar_seq_corrected", "ibar_decoupled"]
+        spacer = {"gA": "ACGTACGTACGTACGTACGT", "gB": "ACGTACGTACGTACGTACGA"}
+
+        def row(read_id, cell, umi, guide, ibar):
+            return dict(zip(columns, [read_id, cell, "1_1_1", umi, guide, spacer[guide], ibar,
+                                      "T_" + guide, 0, 0, "exact", 1, 20, "", "", ibar, False]))
+
+        dedicated = [row(f"d{i}", "01_01_01", umi, "gA", "AAAAAAA") for i, umi in
+                     enumerate(["AAAAAAAAAA", "AAAAAAAAAA", "CCCCCCCCCC", "GGGGGGGGGG"])]
+        dedicated.append(row("d9", "01_01_01", "TTTTTTTTTT", "gB", "CCCCCCC"))
+        gex = [row(f"x{i}", "01_01_01", umi, "gA", "AAAAAAA") for i, umi in
+               enumerate(["ACACACACAC", "TGTGTGTGTG", "CCCCCCCCCC", "CCCCCCCCCC"])]
+        gex += [row(f"y{i}", "01_01_02", umi, "gB", "CCCCCCC") for i, umi in
+                enumerate(["ACACACACAC", "TGTGTGTGTG", "CACACACACA", "GTGTGTGTGT", "AAAAAAAAAA"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "grna_matches").mkdir(parents=True)
+            dedicated_path = out / "grna_matches" / "L1_grna_matches.tsv.gz"
+            gex_path = root / "gex_L1_grna_matches.tsv.gz"
+            pd.DataFrame(dedicated)[columns].to_csv(dedicated_path, sep="\t", index=False)
+            pd.DataFrame(gex)[columns].to_csv(gex_path, sep="\t", index=False)
+            reference = root / "ref.csv"
+            reference.write_text(
+                "# comment line\n"
+                "grna_name,grna_seq,ibar_seq,position,pair_id,target_gene,target_combo\n"
+                f"gA,{spacer['gA']},AAAAAAA,1,P1,T_gA,c\n"
+                f"gB,{spacer['gB']},CCCCCCC,2,P1,T_gB,c\n"
+            )
+            step1a_manifest = root / "step1a.json"
+            step1a_manifest.write_text(json.dumps({"complete": True, "library": "L1"}))
+            manifest_dir = out / "gex_grna_identity" / "manifests"
+            manifest_dir.mkdir(parents=True)
+            (manifest_dir / "L1.step1c.complete.json").write_text(json.dumps({
+                "complete": True,
+                "match_output": str(gex_path),
+                "match_output_sha256": qc_module.file_sha256(str(gex_path)),
+                "step1a_manifest": str(step1a_manifest),
+            }))
+            cfg = {
+                "paths": {"output_dir": str(out), "grna_reference": str(reference)},
+                "libraries": [{"sublibrary_name": "L1"}],
+                "guide_assignment": {
+                    "umi_dedup_ibar": True, "dual_guide_counting_mode": False,
+                    "max_umi_edits": 1, "min_reads_per_umi": 1, "min_umi_threshold": 3,
+                    "multiplet_strategy": "all", "min_dominance_fraction": 0.0,
+                },
+                "gex_grna_contamination_qc": {
+                    "output_dir": str(root / "qc"),
+                    "guide_assignment_impact": {"enabled": True},
+                },
+            }
+            config_path = root / "qc_config.yaml"
+            config_path.write_text(yaml.safe_dump(cfg))
+            with mock.patch.object(
+                qc_module, "validate_step1a_barcode_evidence_with_qc_decoder",
+                return_value={"checked": True},
+            ) as validate:
+                summary = audit_guide_assignment_impact(cfg, str(config_path), "L1")
+            validate.assert_called_once()
+            counts = summary["molecule_counts"]
+            # Dedicated: gA has 3 UMIs (AAAAAAAAAA twice), gB 1. GEX adds two
+            # new gA UMIs to cell 01_01_01 and five gB UMIs to cell 01_01_02;
+            # its CCCCCCCCCC is the same molecule as the dedicated one.
+            self.assertEqual(counts["dedicated_collapsed"], 4)
+            self.assertEqual(counts["gex_collapsed"], 8)
+            self.assertEqual(counts["combined_collapsed"], 11)
+            self.assertEqual(counts["combined_increment"], 7)
+            changes = pd.read_csv(
+                root / "qc" / "L1" / "guide_assignment_impact" / "cell_assignment_changes.csv")
+            status = dict(zip(changes["cell_barcode"], changes["status"]))
+            # Cell keys carry the sublibrary index. 01_01_02 reaches 3 UMIs of
+            # gB only with the GEX reads; 01_01_01 keeps gA.
+            self.assertEqual(status, {"0_01_01_01": "unchanged", "0_01_01_02": "added"})
+            self.assertEqual(summary["assignment_changes"].get("added"), 1)
+
+    def test_guide_impact_refuses_two_read_detection(self):
+        cfg = {
+            "gex_grna_contamination_qc": {"guide_assignment_impact": {"enabled": True}},
+            "guide_assignment": {"min_reads_per_umi": 2},
+        }
+        with self.assertRaises(ValueError) as caught:
+            audit_guide_assignment_impact(cfg, "unused.yaml", "L1")
+        self.assertIn("guide_assignment.min_reads_per_umi", str(caught.exception))
+
     def test_umi_collapse_matches_abundance_directed_rule(self):
         payloads = {
             "AAAAAAAAAA": Counter(total=10, guide=10, guide_target=5),
@@ -622,14 +1020,14 @@ class MiniPipelineTest(unittest.TestCase):
             )
             write_fastq(r2, [(read_id, valid_r2) for read_id, _ in records])
 
-            barcode_data = temp / "barcode_data.csv"
-            pd.DataFrame(
-                [
-                    {"bci": 1, "sequence": "AAAAAAAA", "wind": 1, "bc_round": 1},
-                    {"bci": 1, "sequence": "GGGGGGGG", "wind": 1, "bc_round": 2},
-                    {"bci": 1, "sequence": "ACACACAC", "wind": 1, "bc_round": 3},
-                ]
-            ).to_csv(barcode_data, index=False)
+            process_dir = write_legacy_process(
+                temp / "splitpipe_output" / "gex_L1" / "process",
+                {
+                    1: [(1, "A1", "AAAAAAAA")],
+                    2: [(1, "A1", "GGGGGGGG")],
+                    3: [(1, "A1", "ACACACAC")],
+                },
+            )
 
             run_cfg = {
                 "paths": {
@@ -637,7 +1035,13 @@ class MiniPipelineTest(unittest.TestCase):
                     "output_dir": str(temp / "splitpipe_output"),
                     "grna_reference": str(ROOT / "references/grna_ibar_reference.csv"),
                 },
-                "libraries": [{"sublibrary_name": "L1", "gex_prefix": "TEST"}],
+                "libraries": [
+                    {"sublibrary_name": "L1", "sample_name": "S1", "gex_prefix": "TEST"}
+                ],
+                "splitpipe": {"kit": "WT", "chemistry": "v3", "sample_wells": "A1"},
+                "barcode_decoding": {
+                    "gex": {"calibration": {"first_record": 0, "n_records": 3}}
+                },
                 "grna_structure": structure,
                 "gex_decontamination": copy.deepcopy(base["gex_decontamination"]),
                 "gex_grna_contamination_qc": copy.deepcopy(qc),
@@ -655,13 +1059,14 @@ class MiniPipelineTest(unittest.TestCase):
             run_cfg["gex_grna_contamination_qc"]["bam_audit"].update(
                 {"enabled": True, "required_for_audit": False}
             )
-            run_cfg["gex_grna_contamination_qc"]["molecule_estimation"].update(
-                {
-                    "enabled": True,
-                    "barcode_data_template": str(barcode_data),
-                    "barcode_sample_start": 0,
-                    "barcode_sample_end": 3,
-                }
+            molecule = run_cfg["gex_grna_contamination_qc"]["molecule_estimation"]
+            for key in (
+                "barcode_data_template", "amplicon_sequence", "barcode_sample_start",
+                "barcode_sample_end", "perfect_barcode_cell_fraction",
+            ):
+                molecule.pop(key, None)
+            molecule.update(
+                {"enabled": True, "process_dir_template": str(process_dir)}
             )
             run_cfg["gex_grna_contamination_qc"]["alignment_benchmark"].update(
                 {

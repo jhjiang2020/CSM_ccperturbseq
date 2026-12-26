@@ -77,11 +77,36 @@ echo "  Sublibrary: ${LIB_NAME}"
 echo "  Cores:      ${NSLOTS:-8}"
 echo "=========================================="
 
+# --- Optional pass-through flags (only when the caller gives them) ---
+# Accepted as arguments after the script name or as qsub -v variables:
+#   --allow-missing-library  or CSM_ALLOW_MISSING_LIBRARY=true
+STEP_FLAGS=()
+add_step_flag() {
+    local flag="$1" present
+    for present in ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}; do
+        [[ "${present}" == "${flag}" ]] && return 0
+    done
+    STEP_FLAGS+=("${flag}")
+}
+for argument in "$@"; do
+    case "${argument}" in
+        --allow-missing-library) add_step_flag "${argument}" ;;
+        *) echo "ERROR: unsupported argument ${argument} (accepted: --allow-missing-library)" >&2; exit 2 ;;
+    esac
+done
+case "${CSM_ALLOW_MISSING_LIBRARY:-false}" in
+    true) add_step_flag --allow-missing-library ;;
+    false) ;;
+    *) echo "ERROR: CSM_ALLOW_MISSING_LIBRARY must be true or false, got ${CSM_ALLOW_MISSING_LIBRARY}" >&2; exit 2 ;;
+esac
+if [[ ${#STEP_FLAGS[@]} -gt 0 ]]; then echo "Pass-through flags: ${STEP_FLAGS[*]}"; fi
+
 # --- Run ---
 python -u "${SCRIPTS_DIR}/03_match_grna_ibar.py" \
     --config "${CONFIG}" \
     --library "${LIB_NAME}" \
-    --n_processes "${NSLOTS:-8}"
+    --n_processes "${NSLOTS:-8}" \
+    ${STEP_FLAGS[@]+"${STEP_FLAGS[@]}"}
 
 echo ""
 echo "Step 3 complete for ${LIB_NAME}: $(date)"

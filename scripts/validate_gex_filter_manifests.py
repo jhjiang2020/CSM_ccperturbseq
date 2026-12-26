@@ -1,20 +1,50 @@
 #!/usr/bin/env python3
-"""Validate Step 1a GEX decontamination manifests before combine/resume."""
+"""Validate Step 1a GEX decontamination manifests before combine/resume.
+
+Native libraries (``process/run_definition.json``; DESIGN.md section 10.1):
+every route -- STAR unique, STAR fractional and kallisto -- is checked with
+``gex_alignment.validate_completion`` (the sealed ``{backend}.complete.json``,
+which also binds the filter manifest), and STAR routes must carry the fresh
+harmonized-BAM record written by ``gex_grna_bam_filter.py --register-fresh``.
+
+Legacy libraries (Parse-made, ``process/run_proc_def.json``) and old
+existing-alignment sandboxes keep the v2 rules, so their outputs stay readable.
+"""
 
 import argparse
 import csv
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 import yaml
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+try:
+    from scripts.gex_grna_filter import filter_settings_sha256, load_filter_from_config
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.gex_grna_filter"):
+        raise
+    from gex_grna_filter import filter_settings_sha256, load_filter_from_config
+try:
+    import scripts.gex_alignment as gex_alignment
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.gex_alignment"):
+        raise
+    import gex_alignment
+try:
+    import scripts.barcode_layout as barcode_layout
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_layout"):
+        raise
+    import barcode_layout
 
-from gex_grna_filter import filter_settings_sha256, load_filter_from_config  # noqa: E402
+NATIVE = "native"
+LEGACY = "legacy"
+
+
+def validate_completion(config, config_path, library):
+    """``gex_alignment.validate_completion`` without re-hashing large outputs."""
+    return gex_alignment.validate_completion(config, config_path, library, verify_outputs=False)
 
 EXPECTED_FILTER_SCHEMA = 4
 EXPECTED_HARMONIZED_SCHEMA = 2
@@ -287,7 +317,7 @@ def validate(config_path, only_library=None, verify_bam_hashes=True):
     classifier = load_filter_from_config(config_path)
     expected_hash = classifier.index.stats.reference_sha256
     expected_settings_hash = filter_settings_sha256(classifier.settings)
-    output_root = Path(config["paths"]["output_dir"]).expanduser()
+    output_root = gex_alignment.resolve_path(config["paths"]["output_dir"], config_path)
     existing = decontamination.get("existing_alignment", {}) or {}
     errors = []
     manifests = []
@@ -334,34 +364,49 @@ def validate(config_path, only_library=None, verify_bam_hashes=True):
                 if not candidate or not Path(candidate).is_file():
                     errors.append(f"{name}: missing rejected FASTQ {key}")
         if existing.get("enabled", False):
+            # Old sandboxes (v1.4-v2.1) are read with the v2 rules only.
             template = existing.get(
                 "sandbox_output_dir_template", "{output_dir}/gex_{library}_v1_4"
             )
             run_root = Path(
                 template.format(output_dir=output_root, library=name)
             )
+            vintage = LEGACY
         else:
             run_root = output_root / f"gex_{name}"
-        if config.get("gex_alignment", {}).get("backend", "star") == "kallisto":
             try:
-                try:
-                    from scripts.gex_alignment import validate_completion
-                except ModuleNotFoundError:
-                    from gex_alignment import validate_completion
-                validate_completion(config, config_path, name, verify_outputs=False)
+                vintage = barcode_layout.process_vintage(run_root / "process")
+            except ValueError as exc:
+                errors.append(f"{name}: cannot tell the Step 1a vintage: {exc}")
+                manifests.append(path)
+                continue
+        try:
+            backend = gex_alignment.backend_options(config)
+        except ValueError as exc:
+            errors.append(f"{name}: config key gex_alignment is invalid: {exc}")
+            manifests.append(path)
+            continue
+        if vintage == NATIVE:
+            # Every native route seals {backend}.complete.json (DESIGN.md 7.7).
+            try:
+                validate_completion(config, config_path, name)
+            except (OSError, ValueError, KeyError) as exc:
+                errors.append(f"{name}: native {backend['backend']} Step 1a completion is invalid: {exc}")
+            if backend["backend"] == "kallisto":
+                manifests.append(path)
+                continue
+        elif backend["backend"] == "kallisto":
+            try:
+                validate_completion(config, config_path, name)
             except (OSError, ValueError, KeyError) as exc:
                 errors.append(f"{name}: native kallisto handoff is invalid: {exc}")
             manifests.append(path)
             continue
-        try:
+        elif gex_alignment.uses_shared_counter(backend):
             try:
-                from scripts.gex_alignment import backend_options, uses_shared_counter, validate_completion
-            except ModuleNotFoundError:
-                from gex_alignment import backend_options, uses_shared_counter, validate_completion
-            if uses_shared_counter(backend_options(config)):
-                validate_completion(config, config_path, name, verify_outputs=False)
-        except (OSError, ValueError, KeyError) as exc:
-            errors.append(f"{name}: fractional STAR handoff is invalid: {exc}")
+                validate_completion(config, config_path, name)
+            except (OSError, ValueError, KeyError) as exc:
+                errors.append(f"{name}: fractional STAR handoff is invalid: {exc}")
         harmonized_path = (
             run_root / "process" / "csm_harmonized_bam.complete.json"
         )

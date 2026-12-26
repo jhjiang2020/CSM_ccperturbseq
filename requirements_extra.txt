@@ -1,20 +1,49 @@
 # ==============================================================================
-# ccPerturbSeq Pipeline — Additional Python Dependencies
+# ccPerturbSeq Pipeline — Python dependencies of the production steps (v3)
 # ==============================================================================
-# These packages are needed ON TOP of the Parse Biosciences split-pipe install.
-# split-pipe already provides: numpy, pandas, scipy, matplotlib, scanpy,
-# anndata, h5py, pysam, natsort, leidenalg, python-igraph, indexed_gzip,
-# jinja2, psutil, python-calamine, Cython, numba.
+# From v3 the pipeline no longer runs Parse split-pipe, so nothing below is
+# provided by a Parse installation any more. These are the third-party modules
+# the production steps (0-5, layout detection, reference builder) import.
+# Versions tested in production: Python 3.12, pandas 3.0.5, anndata 0.12.10.
 #
-# Install with:
-#   conda activate splitpipe
-#   pip install -r requirements_extra.txt
+# Install into the environment named by environment.conda_env:
+#   conda activate <your environment>
+#   python -m pip install -r requirements_extra.txt
+#
+# An existing environment that already runs the pipeline keeps working: pip
+# leaves packages that satisfy these lines untouched.
 # ==============================================================================
 
-# Required: configuration file parsing (may already be installed)
+# Configuration files (every step)
 pyyaml>=6.0
 
-# Required when gex_decontamination.enabled is true. Step 1a fails fast without
-# this C-backed bit-parallel alignment implementation so a large run cannot
-# silently enter the rejected pure-Python performance path.
+# Tables, arrays and sparse matrices (Steps 1a-5)
+numpy>=1.26
+pandas>=2.2
+scipy>=1.13
+
+# AnnData products (Step 1a/1b per-sample DGE files, Step 5 combined_adata.h5ad)
+anndata>=0.10
+h5py>=3.10
+
+# BAM reading (STAR counting in Step 1a; harmonized-BAM record with GEX
+# decontamination)
+pysam>=0.22
+
+# Step 4 QC plots
+matplotlib>=3.8
+
+# Required by Step 3 (gRNA matching) and, when gex_decontamination.enabled is
+# true, by Step 1a. Both stop at start-up without this C-backed bit-parallel
+# aligner rather than fall back to a slow pure-Python search.
 edlib>=1.3
+
+# ------------------------------------------------------------------------------
+# Command-line tools (not installable with pip). Install them in the same
+# environment, for example: conda install -c bioconda -c conda-forge star samtools pigz
+#   STAR      GEX alignment in Step 1a and the reference builder
+#             (scripts/build_gex_reference.py); 2.7.10b and 2.7.11b are in use
+#   samtools  name sort and checks of the Step 1a alignment
+#   pigz      optional; the reference builder uses it to compress when present
+# Step 1a records the STAR and samtools versions it ran with.
+# ------------------------------------------------------------------------------

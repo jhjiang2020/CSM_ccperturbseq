@@ -50,6 +50,24 @@ assign_mod = importlib.import_module("scripts.04_assign_grna_to_cells")
 assign_dual_guide_pairs = assign_mod.assign_dual_guide_pairs
 
 
+def detection_ledger(umi_df, cfg):
+    """The Step 4 ledger as guide detection sees it (B2C section 4.1).
+
+    Since v3 the ledger keeps every group and carries `umi_count` (all UMIs)
+    and `umi_count_r2` (UMIs with at least 2 reads);
+    `guide_assignment.min_reads_per_umi` selects which one detection uses.
+    The returned frame holds that count in `umi_count` (all-UMI count in
+    `umi_count_all`) with zero-count groups left out, which is what Step 4's
+    assignment functions receive. A ledger written before v3 has no
+    `umi_count_r2`; Step 4 had already filtered it, so it is returned as is.
+    """
+    from scripts.guide_calls import select_for_detection
+    from scripts.pipeline_config import guide_options
+    if 'umi_count_r2' not in umi_df.columns:
+        return umi_df
+    return select_for_detection(umi_df, guide_options(cfg)['min_reads_per_umi'])
+
+
 # ============================================================================
 # Part A: Ambient Noise Estimation & Guide UMI Distributions
 # ============================================================================
@@ -1313,7 +1331,7 @@ def main():
     print(f"    AnnData: {len(valid_bcs):,} valid cells")
     
     assignment_df = pd.read_csv(assign_path)
-    umi_df = pd.read_csv(umi_counts_path)
+    umi_df = detection_ledger(pd.read_csv(umi_counts_path), cfg)
     ref_df = pd.read_csv(ref_path)
     if 'guide_unit_id' in umi_df.columns and not legacy_model_eligible(umi_df):
         cell_design_qc(assignment_df, umi_df, out_dir, valid_bcs)
@@ -1332,7 +1350,7 @@ def main():
         dist_df.to_csv(os.path.join(out_dir, 'q2_guide_umi_distributions.csv'), index=False)
         
     # --- Part B ---
-    decouple_result = analyze_grna_ibar_pairing(umi_counts_path, ref_df, out_dir, valid_bcs=valid_bcs)
+    decouple_result = analyze_grna_ibar_pairing(umi_df, ref_df, out_dir, valid_bcs=valid_bcs)
     cell_decouple_rate = decouple_result['cell_decoupling_rate']
     plot_decoupling_vs_umi_threshold(decouple_result['summary_df'], os.path.join(out_dir, 'q2_decoupling_vs_umi_threshold.png'))
     

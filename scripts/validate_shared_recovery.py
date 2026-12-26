@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Compare a shared-policy pilot benchmark with archived v2.1 evidence."""
+"""Compare a shared-policy pilot benchmark with archived v2.1 evidence.
+
+Reads gzip match tables (`*_matches.tsv.gz`); the per-cell sample column is
+filled from `libraries[].sample_name` when present (Step 4 itself takes the
+sample from the barcode layout).
+"""
 import argparse
 import gzip
 import csv
 import json
 from pathlib import Path
 import pandas as pd
-from benchmark_grna_recovery import load
+try:
+    from scripts.benchmark_grna_recovery import load
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.benchmark_grna_recovery"):
+        raise
+    from benchmark_grna_recovery import load
 
 
 def same_table(left, right, ignore=()):
@@ -74,7 +84,7 @@ def run(base, previous):
         groups = step4._determine_group_cols(str(current/'baseline_matches.tsv.gz'), True)
         actual, _ = step4.stream_library_umi_dedup_sources(
             [('baseline',current/'baseline_matches.tsv.gz'),('rescue',compact)], name,
-            lib['sample_name'], index, groups, cfg['guide_assignment'].get('max_umi_edits',1),
+            lib.get('sample_name', ''), index, groups, cfg['guide_assignment'].get('max_umi_edits',1),
             cfg['guide_assignment'].get('min_reads_per_umi',1))
         expected = pd.read_csv(current/'auto_umi_counts.csv.gz', keep_default_na=False)
         detail = pd.DataFrame([json.loads(v) for v in actual.pop('structure_correction')])

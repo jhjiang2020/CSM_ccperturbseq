@@ -42,9 +42,40 @@ except ImportError:  # Direct execution as ``python scripts/<name>.py``.
         make_diagnostic_plots,
         write_diagnostic_products,
     )
+# Sibling imports (DESIGN.md section 14, rule 10).
+try:
+    import scripts.guide_umi as guide_umi
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.guide_umi"):
+        raise
+    import guide_umi
+try:
+    import scripts.barcode_layout as barcode_layout
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.barcode_layout"):
+        raise
+    import barcode_layout
+try:
+    import scripts.grna_io as grna_io
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.grna_io"):
+        raise
+    import grna_io
+try:
+    import scripts.pipeline_config as pipeline_config
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.pipeline_config"):
+        raise
+    import pipeline_config
+try:
+    import scripts.fastq_inputs as fastq_inputs
+except ModuleNotFoundError as error:
+    if error.name not in ("scripts", "scripts.fastq_inputs"):
+        raise
+    import fastq_inputs
 
 
-DEFAULT_LOADED = {"C1": 16250, "C2": 16250, "T1": 18750, "T2": 18750}
+DEFAULT_LOADED ={"C1": 16250, "C2": 16250, "T1": 18750, "T2": 18750}
 DEFAULT_THRESHOLDS = (1, 3, 5, 10)
 DEFAULT_CELL_TARGETS = (10_000, 25_000, 50_000, 100_000)
 DEFAULT_INPUT_CELL_SCENARIOS = (10_000, 16_250, 18_750, 22_118, 88_473)
@@ -134,20 +165,40 @@ def file_identity(
     return result
 
 
-def library_layout(cfg: dict) -> list[dict]:
-    """Add global and within-sample indices used by Step 5 barcode mapping."""
+def library_layout(cfg: dict, config_path: Path | str | None = None) -> list[dict]:
+    """Add global and within-sample indices used by Step 5 barcode mapping.
+
+    Samples come from ``pipeline_config.library_samples`` (DESIGN.md section
+    9): ``barcode_layout.samples`` / ``libraries[].samples``, or the legacy
+    ``libraries[].sample_name``. ``sample_indices`` maps each sample of a
+    library to ``k``, the library's 1-based ordinal among the config-ordered
+    libraries carrying that sample (the ``__s<k>`` suffix of
+    ``gex_combined/<sample>``). A one-sample library also gets ``sample_name``
+    and ``sample_sublib_index``.
+    """
+    names = [str(library["sublibrary_name"]) for library in cfg["libraries"]]
+    if len(names) != len(set(names)):
+        raise ValueError(f"Duplicate sublibrary names (libraries[].sublibrary_name): {names}")
+    translated = pipeline_config.translate_legacy(cfg, config_path)
     sample_seen: Counter[str] = Counter()
     layout = []
     for global_index, library in enumerate(cfg["libraries"]):
-        sample = str(library["sample_name"])
-        sample_seen[sample] += 1
+        name = str(library["sublibrary_name"])
+        indices = {}
+        for sample in pipeline_config.library_samples(translated, name):
+            sample_seen[sample] += 1
+            indices[sample] = sample_seen[sample]
         entry = dict(library)
         entry["global_index"] = global_index
-        entry["sample_sublib_index"] = sample_seen[sample]
+        entry["sample_indices"] = indices
+        if len(indices) == 1:
+            ((sample, index),) = indices.items()
+            entry["sample_name"] = sample
+            entry["sample_sublib_index"] = index
+        else:
+            entry.pop("sample_name", None)
+            entry.pop("sample_sublib_index", None)
         layout.append(entry)
-    names = [entry["sublibrary_name"] for entry in layout]
-    if len(names) != len(set(names)):
-        raise ValueError(f"Duplicate sublibrary names: {names}")
     return layout
 
 
@@ -164,26 +215,25 @@ def load_gex_good_cells(output_dir: Path, layout: Sequence[dict]) -> pd.DataFram
     frames = []
     cache: dict[str, pd.DataFrame] = {}
     for entry in layout:
-        sample = entry["sample_name"]
-        if sample not in cache:
-            path = output_dir / "gex_combined" / sample / "DGE_filtered" / "cell_metadata.csv"
-            cache[sample] = pd.read_csv(path)
-        metadata = cache[sample]
-        required = {"bc_wells", "species", "tscp_count", "mread_count"}
-        missing = sorted(required - set(metadata.columns))
-        if missing:
-            raise ValueError(f"{sample} cell metadata is missing columns: {missing}")
-        suffix_index = entry["sample_sublib_index"]
-        base = metadata["bc_wells"].map(lambda value: split_combined_barcode(str(value), suffix_index))
-        frame = metadata.loc[base.notna()].copy()
-        frame["base_barcode"] = base.loc[base.notna()].values
-        frame = frame[frame["species"].astype(str) == "hg38"].copy()
-        frame["bc_wells"] = frame["base_barcode"].map(
-            lambda value: global_barcode(value, entry["global_index"])
-        )
-        frame["sublibrary"] = entry["sublibrary_name"]
-        frame["sample_name"] = sample
-        frames.append(frame)
+        for sample, suffix_index in entry["sample_indices"].items():
+            if sample not in cache:
+                path = output_dir / "gex_combined" / sample / "DGE_filtered" / "cell_metadata.csv"
+                cache[sample] = pd.read_csv(path)
+            metadata = cache[sample]
+            required = {"bc_wells", "species", "tscp_count", "mread_count"}
+            missing = sorted(required - set(metadata.columns))
+            if missing:
+                raise ValueError(f"{sample} cell metadata is missing columns: {missing}")
+            base = metadata["bc_wells"].map(lambda value: split_combined_barcode(str(value), suffix_index))
+            frame = metadata.loc[base.notna()].copy()
+            frame["base_barcode"] = base.loc[base.notna()].values
+            frame = frame[frame["species"].astype(str) == "hg38"].copy()
+            frame["bc_wells"] = frame["base_barcode"].map(
+                lambda value: global_barcode(value, entry["global_index"])
+            )
+            frame["sublibrary"] = entry["sublibrary_name"]
+            frame["sample_name"] = sample
+            frames.append(frame)
     result = pd.concat(frames, ignore_index=True)
     if result["bc_wells"].duplicated().any():
         duplicated = result.loc[result["bc_wells"].duplicated(), "bc_wells"].head().tolist()
@@ -205,6 +255,90 @@ def unwrap_library_yaml(path: Path, library: str) -> dict:
     return payload
 
 
+SAMPLE_SUMMARY_COLUMNS = (
+    "valid_barcode_fraction",
+    "sequencing_saturation",
+    "transcriptome_map_fraction",
+)
+
+
+def _run_sample_names(process_dir: Path, entry: Mapping) -> tuple[str, list[str]]:
+    """Vintage of a GEX process directory and the sample names its run recorded.
+
+    Native (``run_definition.json``): the samples of the run definition.
+    Parse-made (``run_proc_def.json``): each recorded sample name and its
+    combine spelling ``<name>_<k>``, ``k`` being the library's 1-based position
+    among the libraries of that sample (``sample_sublib_index``).
+    """
+    vintage = barcode_layout.process_vintage(process_dir)
+    if vintage == "native":
+        definition = barcode_layout.read_run_definition(process_dir)
+        return vintage, [str(name) for name in definition["samples"]]
+    run_path = process_dir / barcode_layout.LEGACY_RUN_DEFINITION_NAME
+    try:
+        recorded = json.loads(run_path.read_text())["sample"]["samples"]
+        names = [str(sample["name"]) for sample in recorded if not sample.get("meta")]
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"{run_path}: cannot read sample.samples[].name ({error!r})") from None
+    index = entry.get("sample_sublib_index")
+    spelled = list(names)
+    if index is not None:
+        spelled += [f"{name}_{int(index)}" for name in names]
+    return vintage, spelled
+
+
+def load_sample_summary(library_dir: Path, entry: Mapping) -> dict[str, float]:
+    """Library-level QC fractions from ``gex_<lib>/agg_sample_summary.csv``.
+
+    Rows are selected by the ``sample`` column, never by position: the file
+    also carries the loading record, and a native library has one row per
+    sample. With one selected row its values are returned. With several,
+    ``valid_barcode_fraction`` and ``transcriptome_map_fraction`` (library
+    level) must agree across the rows, and ``sequencing_saturation`` is
+    recomputed over the samples as ``1 - sum(number_of_tscp) /
+    sum(number_of_mreads)``.
+    """
+    path = library_dir / "agg_sample_summary.csv"
+    frame = pd.read_csv(path, dtype={"sample": object}, keep_default_na=False,
+                        na_values={column: ["", "nan", "NaN"] for column in SAMPLE_SUMMARY_COLUMNS})
+    missing = [column for column in ("sample",) + SAMPLE_SUMMARY_COLUMNS if column not in frame]
+    if missing:
+        raise ValueError(f"{path} lacks the columns {missing}")
+    vintage, names = _run_sample_names(library_dir / "process", entry)
+    selected = frame[frame["sample"].astype(str).isin(names)]
+    if selected.empty:
+        raise ValueError(
+            f"{path}: no row for the samples of this run ({', '.join(names)}); "
+            f"rows hold {sorted(frame['sample'].astype(str))}"
+        )
+    if vintage == "legacy" and len(selected) != 1:
+        raise ValueError(
+            f"{path}: {len(selected)} rows match the Parse-made run's sample "
+            f"({', '.join(names)}); expected exactly one"
+        )
+    if len(selected) == 1:
+        row = selected.iloc[0]
+        return {column: float(row[column]) for column in SAMPLE_SUMMARY_COLUMNS}
+    result = {}
+    for column in ("valid_barcode_fraction", "transcriptome_map_fraction"):
+        values = selected[column].astype(float).unique()
+        if len(values) != 1:
+            raise ValueError(
+                f"{path}: library-level column {column} differs between samples: "
+                f"{sorted(values.tolist())}"
+            )
+        result[column] = float(values[0])
+    for column in ("number_of_tscp", "number_of_mreads"):
+        if column not in selected:
+            raise ValueError(
+                f"{path} lacks {column}, needed to combine sequencing_saturation over samples"
+            )
+    mreads = float(selected["number_of_mreads"].astype(float).sum())
+    tscp = float(selected["number_of_tscp"].astype(float).sum())
+    result["sequencing_saturation"] = (1.0 - tscp / mreads) if mreads else math.nan
+    return result
+
+
 def load_raw_and_stage_stats(output_dir: Path, layout: Sequence[dict]) -> pd.DataFrame:
     rows = []
     for entry in layout:
@@ -212,7 +346,7 @@ def load_raw_and_stage_stats(output_dir: Path, layout: Sequence[dict]) -> pd.Dat
         gex_stats = read_stat_csv(
             output_dir / f"gex_{library}" / "process" / "pre_align_stats.csv"
         )
-        gex_summary = pd.read_csv(output_dir / f"gex_{library}" / "agg_sample_summary.csv").iloc[0]
+        gex_summary = load_sample_summary(output_dir / f"gex_{library}", entry)
         extraction = unwrap_library_yaml(
             output_dir / "grna_barcodes" / f"{library}_extraction_stats.yaml", library
         )
@@ -343,7 +477,7 @@ def barcode_validity_diagnostic(raw_stats: pd.DataFrame) -> pd.DataFrame:
                     raw.gex_bc3_perfect_fraction if arm == "GEX" else math.nan
                 ),
                 "quality_source": (
-                    "split-pipe pre_align_stats"
+                    "GEX Step 1a pre_align_stats"
                     if arm == "GEX"
                     else "not_recorded_by_step2"
                 ),
@@ -801,20 +935,15 @@ def write_cohort_manifest(
 
 
 def directional_umi_collapse(umi_counts: Mapping[str, int], max_edits: int = 1) -> int:
-    if len(umi_counts) <= 1 or max_edits <= 0:
-        return len(umi_counts)
-    ordered = sorted(umi_counts, key=lambda value: umi_counts[value], reverse=True)
-    parent: set[str] = set()
-    for index, high in enumerate(ordered):
-        if high in parent:
-            continue
-        for low in ordered[index + 1 :]:
-            if low in parent or len(high) != len(low):
-                continue
-            if sum(a != b for a, b in zip(high, low)) <= max_edits:
-                if umi_counts[high] >= 2 * umi_counts[low] - 1:
-                    parent.add(low)
-    return len(ordered) - len(parent)
+    """Collapsed UMI count of one guide group: the shared rule of ``guide_umi``.
+
+    One-hop collapse with ties in read count broken by UMI sequence
+    (B2C section 4.1), so the count does not depend on input order.
+    ``max_edits`` is ``guide_assignment.max_umi_edits``.
+    """
+    return guide_umi.count_umis(
+        {str(umi): int(reads) for umi, reads in umi_counts.items()}, max_edits
+    ).umi_count
 
 
 def downsample_gex(
@@ -1129,40 +1258,113 @@ def downsample_grna(
         )
     ).all():
         raise AssertionError("gRNA rarefaction cohort UMI ordering failed")
-    if int(full_good_cells) != int(cohort["expected_t5_good_cells"]):
-        raise AssertionError(
-            f"{library}: full-depth downsample has {int(full_good_cells):,} "
-            f"threshold-5 cells, expected {int(cohort['expected_t5_good_cells']):,}"
-        )
     full = frame.loc[frame["fraction"] == 1.0].iloc[0]
     production = full_annotations
+    # The pre-collapse UMI count does not depend on the collapse tie rule.
     if "umi_count_raw" in production and int(
         full["precollapse_umis_all_barcodes"]
     ) != int(production["umi_count_raw"].sum()):
         raise AssertionError(f"{library}: full-depth pre-collapse UMI total changed")
-    if "umi_count" in production and int(
-        full["collapsed_umis_all_barcodes"]
-    ) != int(production["umi_count"].sum()):
-        raise AssertionError(f"{library}: full-depth collapsed UMI total changed")
+    vintage = grna_ledger_vintage(output_dir)
+    parity = {
+        "sublibrary": library,
+        "ledger": str(Path("grna_assignment") / "grna_umi_counts.csv.gz"),
+        "ledger_vintage": vintage,
+        "downsample_collapsed_umis_all_barcodes": int(full["collapsed_umis_all_barcodes"]),
+        "ledger_collapsed_umis_all_barcodes": (
+            int(production["umi_count"].sum()) if "umi_count" in production else None
+        ),
+        "downsample_t5_good_cells": int(full_good_cells),
+        "cohort_manifest_t5_good_cells": int(cohort["expected_t5_good_cells"]),
+    }
+    mismatches = []
+    if int(full_good_cells) != int(cohort["expected_t5_good_cells"]):
+        mismatches.append(
+            f"full-depth downsample has {int(full_good_cells):,} threshold-5 cells, "
+            f"the cohort manifest {int(cohort['expected_t5_good_cells']):,}"
+        )
+    if (
+        parity["ledger_collapsed_umis_all_barcodes"] is not None
+        and parity["downsample_collapsed_umis_all_barcodes"]
+        != parity["ledger_collapsed_umis_all_barcodes"]
+    ):
+        mismatches.append(
+            "full-depth collapsed UMI total "
+            f"{parity['downsample_collapsed_umis_all_barcodes']:,} differs from the "
+            f"Step 4 ledger total {parity['ledger_collapsed_umis_all_barcodes']:,}"
+        )
+    parity["mismatches"] = mismatches
     destination = report_dir / "downsampling" / f"grna_{library}.csv"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if mismatches and vintage == GRNA_LEDGER_V3:
+        raise AssertionError(f"{library}: " + "; ".join(mismatches))
+    if mismatches:
+        # A ledger without the Step 4 record was made by the pre-v3 Step 4,
+        # whose UMI collapse broke read-count ties by first appearance; this
+        # audit uses guide_umi (ties by UMI sequence), so totals may differ.
+        print(
+            f"WARNING {library}: {'; '.join(mismatches)}. The ledger "
+            f"output/grna_assignment/grna_umi_counts.csv.gz has no Step 4 record "
+            f"({GRNA_STEP4_RECORD_NAME}): it was made by the pre-v3 Step 4, whose "
+            "UMI collapse broke read-count ties by first appearance, while this "
+            "audit breaks them by UMI sequence (guide_umi). Re-run Step 4 for "
+            "exact parity. Differences are recorded in "
+            f"downsampling/grna_{library}_ledger_parity.json.",
+            file=sys.stderr,
+        )
+    (destination.parent / f"grna_{library}_ledger_parity.json").write_text(
+        json.dumps(parity, indent=2, sort_keys=True) + "\n"
+    )
     frame.to_csv(destination, index=False)
     return destination
 
 
-def resolve_fastqs(cfg: dict, library: str, arm: str) -> tuple[list[Path], list[Path]]:
-    entry = next(
-        item for item in cfg["libraries"] if item["sublibrary_name"] == library
+GRNA_STEP4_RECORD_NAME = "grna_dedicated.record.json"
+GRNA_LEDGER_V3 = "v3_step4_record"
+GRNA_LEDGER_PRE_V3 = "pre_v3_no_step4_record"
+
+
+def grna_ledger_vintage(output_dir: Path) -> str:
+    """Vintage of ``grna_assignment/grna_umi_counts.csv.gz``.
+
+    A ledger written by the v3 Step 4 sits beside its step record
+    (``grna_dedicated.record.json``, schema ``csm-grna-step-record``); its
+    collapse is the ``guide_umi`` rule this audit uses, so parity is exact. A
+    ledger without the record is from the pre-v3 Step 4 (ties broken by first
+    appearance). A record that is present but unreadable is an error.
+    """
+    path = output_dir / "grna_assignment" / GRNA_STEP4_RECORD_NAME
+    record = grna_io.read_step_record(path)
+    if record is None:
+        return GRNA_LEDGER_PRE_V3
+    step = (record.get("body") or {}).get("step")
+    if step != "step4":
+        raise ValueError(f"{path}: step record of step {step!r}, expected 'step4'")
+    return GRNA_LEDGER_V3
+
+
+def resolve_fastqs(
+    cfg: dict, library: str, arm: str, config_path: Path | str | None = None
+) -> tuple[list[Path], list[Path]]:
+    """R1 and R2 FASTQs of one library and arm, in pipeline order.
+
+    Resolved through ``fastq_inputs.resolve_fastq_pairs`` (DESIGN.md section 2
+    rule 8): ``libraries[].gex_fastqs`` / ``grna_fastqs`` when given, else
+    discovery of ``gex_prefix`` / ``grna_prefix`` under ``paths.fastq_dir``.
+    """
+    arm_key = {"GEX": "gex", "gRNA": "grna"}.get(arm)
+    if arm_key is None:
+        raise ValueError(f"arm must be GEX or gRNA, got {arm!r}")
+    pairs = fastq_inputs.resolve_fastq_pairs(
+        cfg, library, arm_key,
+        config_path=None if config_path is None else str(config_path),
     )
-    prefix = entry["gex_prefix"] if arm == "GEX" else entry["grna_prefix"]
-    root = Path(cfg["paths"]["fastq_dir"])
-    r1 = sorted(root.glob(f"*{prefix}*_R1_*.fastq.gz"))
-    r2 = sorted(root.glob(f"*{prefix}*_R2_*.fastq.gz"))
-    if not r1 or len(r1) != len(r2):
+    if not pairs:
         raise FileNotFoundError(
-            f"{library} {arm}: expected paired FASTQs, found {len(r1)} R1 and {len(r2)} R2"
+            f"{library} {arm}: no FASTQ pairs resolved (libraries[].{arm_key}_fastqs "
+            f"or libraries[].{arm_key}_prefix under paths.fastq_dir)"
         )
-    return r1, r2
+    return [Path(pair.r1) for pair in pairs], [Path(pair.r2) for pair in pairs]
 
 
 def count_fastq_records(path: Path, threads: int) -> int:
@@ -1202,8 +1404,9 @@ def fastq_count_command(
     library: str,
     arm: str,
     threads: int,
+    config_path: Path | str | None = None,
 ) -> Path:
-    r1_files, r2_files = resolve_fastqs(cfg, library, arm)
+    r1_files, r2_files = resolve_fastqs(cfg, library, arm, config_path)
     rows = []
     for r1, r2 in zip(r1_files, r2_files):
         r1_count = count_fastq_records(r1, threads)
@@ -1921,11 +2124,38 @@ def build_barcode_crossover_report(
         "step2_historical",
         "step2_future_contract_aligned",
     )
+    # Products made before v3 have no barcode_source column: their
+    # step2_historical profile decoded the Parse runtime collection (a
+    # Round-1 superset of the Step-1a contract). Since v3 it decodes the
+    # config's barcode layout, the same whitelist as Step 1a.
+    v3_step2 = "barcode_source" in decoder.columns and set(
+        decoder.loc[decoder["decoder"] == "step2_historical", "barcode_source"].astype(str)
+    ) == {"config_barcode_layout"}
+    step2_label = "Step 2 (config layout)" if v3_step2 else "Historical Step 2"
     decoder_labels = {
         "step1a_native": "Step 1a native",
-        "step2_historical": "Historical Step 2",
+        "step2_historical": step2_label,
         "step2_future_contract_aligned": "Future Step 2",
     }
+    if v3_step2:
+        reference_sentence = (
+            "BC1 reference evidence—separating intended sample wells from the\n"
+            "other canonical Round-1 sequences of the barcode layout—is:"
+        )
+        collection_sentence = (
+            "The Step 2 profile on the config layout (whose Round-1 whitelist equals\n"
+            "the Step-1a contract) and the future contract-aligned profile differed by only"
+        )
+        gate_sentence = "Step-2 50-nt"
+    else:
+        reference_sentence = (
+            "BC1 reference evidence—separating intended A1–B12 wells from canonical\n"
+            "C1–D12 sequences and the historical runtime-only auxiliary collection—is:"
+        )
+        collection_sentence = (
+            "The 141-sequence\nhistorical collection and the future contract-aligned profile differed by only"
+        )
+        gate_sentence = "historical Step-2 50-nt"
 
     library_rows = []
     for (library, arm), subset in decoder.groupby(
@@ -2473,8 +2703,7 @@ Independent fixed-slice mapping by barcode round gives:
 
 {markdown_table(round_display, percent_formats)}
 
-BC1 reference evidence—separating intended A1–B12 wells from canonical
-C1–D12 sequences and the historical runtime-only auxiliary collection—is:
+{reference_sentence}
 
 {markdown_table(reference_display, percent_formats)}
 
@@ -2500,12 +2729,11 @@ unique intended A1–B12 barcode:
 **Integrated interpretation.** Applying the same Step-1a decoder to both arms
 left a **{100 * persistent_arm_gap:.2f}-point** gRNA-minus-GEX gap
 ({100 * decoder_means.loc[('GEX', 'step1a_native')]:.2f}% versus
-{100 * decoder_means.loc[('gRNA', 'step1a_native')]:.2f}%). Historical Step 2
+{100 * decoder_means.loc[('gRNA', 'step1a_native')]:.2f}%). {step2_label}
 changed acceptance by
 {100 * strictness_by_arm['GEX']:.2f} points on GEX input and
 {100 * strictness_by_arm['gRNA']:.2f} points on gRNA input, so its stricter
-profile slightly **narrows**, rather than creates, the arm gap. The 141-sequence
-historical collection and the future contract-aligned profile differed by only
+profile slightly **narrows**, rather than creates, the arm gap. {collection_sentence}
 {100 * abs(
     decoder_means.loc[('GEX', 'step2_historical')]
     - decoder_means.loc[('GEX', 'step2_future_contract_aligned')]
@@ -2558,7 +2786,7 @@ reference.
 This experiment attributes effects to decoder behavior versus input-read
 composition; a linker-associated rescue supports positional displacement but
 does not by itself distinguish molecular damage, PCR artifacts, or sequencing
-indels. The Step-1a 58-nt and historical Step-2 50-nt R2 gates were evaluated
+indels. The Step-1a 58-nt and {gate_sentence} R2 gates were evaluated
 separately; the paired-read follow-up above evaluates R1 overlap and TSO/adapter
 read-through independently.
 
@@ -3912,6 +4140,17 @@ prove whitelist identity, so
                 parity["bc_round"] == 1, "runtime_only_sequences"
             ].max()
         )
+        if configured_extras > 0:
+            extras_paragraph = f"""The configured Step-2 collection contains **{configured_extras} additional
+round-1 sequences per library**. They are auxiliary primer barcodes absent from
+the persisted normal-use-case Step-1a contract. These products predate the
+native (v3) pipeline: Step 2 now decodes with the barcode layout of the config,
+which is checked for exact parity with the Step-1a contract before any FASTQ
+is read, so no superset of Round-1 barcodes is decoded."""
+        else:
+            extras_paragraph = """The Step-2 whitelist is the barcode layout of the config, and it equals the
+Step-1a whitelist: no Round-1 sequence is decoded by Step 2 that the Step-1a
+contract lacks."""
         reconciliation = validations.get(
             "barcode_rejection_diagnostic", {}
         ).get("independent_reconciliation", {})
@@ -3925,11 +4164,7 @@ configured runtime:
 
 {markdown_table(parity_display)}
 
-The configured Step-2 collection contains **{configured_extras} additional
-round-1 sequences per library**. They are auxiliary primer barcodes absent from
-the persisted normal-use-case Step-1a contract. The production gate now
-restricts `BCInfo` to the persisted contract and revalidates exact parity before
-reading a FASTQ; it does not process under the superset silently.
+{extras_paragraph}
 
 Native rejection outcomes across the two deterministic windows are:
 
@@ -4290,7 +4525,7 @@ def summarize(args) -> None:
     work_dir = Path(args.work_dir).resolve()
     report_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    layout = library_layout(cfg)
+    layout = library_layout(cfg, config_path)
     names = [entry["sublibrary_name"] for entry in layout]
     loaded = parse_named_ints(args.loaded_cells)
     if set(loaded) != set(names):
@@ -4825,7 +5060,7 @@ def build_parser() -> argparse.ArgumentParser:
         config_path = Path(args.config).resolve()
         cfg = load_yaml(config_path)
         output_dir = resolve_output_dir(config_path, cfg, args.output_dir)
-        layout = library_layout(cfg)
+        layout = library_layout(cfg, config_path)
         gex = load_gex_good_cells(output_dir, layout)
         guide_counts = load_guide_umi_counts(output_dir)
         assignments = pd.read_csv(
@@ -4913,6 +5148,7 @@ def build_parser() -> argparse.ArgumentParser:
             args.library,
             args.arm,
             args.threads,
+            config_path=Path(args.config).resolve(),
         )
         print(result)
 

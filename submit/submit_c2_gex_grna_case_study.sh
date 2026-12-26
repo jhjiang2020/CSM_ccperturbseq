@@ -60,7 +60,7 @@ reuse -q Samtools || true
 command -v samtools
 command -v pigz
 PYTHON_BIN=$(command -v python3 2>/dev/null || command -v python)
-"${PYTHON_BIN}" -c 'import pandas, pysam, splitpipe, yaml'
+"${PYTHON_BIN}" -c 'import pandas, pysam, yaml'
 
 mkdir -p "${SCRATCH_ROOT}" "${CASE_OUTPUT}"
 

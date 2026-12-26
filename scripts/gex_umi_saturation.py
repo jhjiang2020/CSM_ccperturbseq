@@ -3,9 +3,11 @@
 
 The rRNA audit records a cell-UMI hash only for rRNA-positive reads, so it
 cannot say how many molecules a library actually yields. This streams R2,
-replays the same Parse barcode decode the audit uses, and accumulates the
-frequency-of-frequencies histogram of reads per molecule, which is the
-sufficient statistic for an exact rarefaction curve.
+decodes it with the pipeline's own barcode decoder (``barcode_layout`` and
+``barcode_decoder``: the config layout, the GEX decoding profile and the
+parity accept/reject rule), and accumulates the frequency-of-frequencies
+histogram of reads per molecule, which is the sufficient statistic for an
+exact rarefaction curve.
 
 No cell barcodes, UMIs, read identifiers, or sequences reach the durable
 products: molecules and cells are carried as 64-bit hashes during the pass and
@@ -16,14 +18,15 @@ from __future__ import annotations
 
 import argparse
 import array
-import gzip
+import contextlib
+import dataclasses
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
 
 
 RAREFACTION_FRACTIONS = tuple(
@@ -36,22 +39,50 @@ RAREFACTION_FRACTIONS = tuple(
 )
 PASSING_ROUND_STATUSES = ("exact", "unique_corrected")
 LIBRARY_COLUMNS = ("library", "platform", "cohort", "audit_dir", "fastq_manifest")
+# Decoder labels recorded in umi_summary.json["barcode_decoding"]["decoder"].
+# Summaries written before the native decoder carry no such key.
+NATIVE_DECODER = "native"
+LEGACY_DECODER = "parse_runtime_kit"
+ACCEPTED_DECODE_STATUSES = ("exact", "corrected")
+DECODER_ARM = "gex"
+
+
+class CountError(ValueError):
+    """The count stage cannot run as configured; the message names the cause."""
+
+
+def _sibling(name: str):
+    """Import a sibling module of scripts/ (DESIGN.md section 14 rule 10)."""
+    import importlib
+
+    try:
+        return importlib.import_module(f"scripts.{name}")
+    except ModuleNotFoundError as error:
+        if error.name not in ("scripts", f"scripts.{name}"):
+            raise
+        return importlib.import_module(name)
 
 
 def _load_runtime():
-    try:
-        from scripts.rrna_barcode_diagnostic import (
-            hash_cell_umi,
-            prepare_corrector,
-            read_fastq_record,
-        )
-    except ImportError:
-        from rrna_barcode_diagnostic import (
-            hash_cell_umi,
-            prepare_corrector,
-            read_fastq_record,
-        )
-    return hash_cell_umi, prepare_corrector, read_fastq_record
+    """``(pipeline_config, barcode_layout, barcode_decoder, fastq_inputs)``."""
+    return (
+        _sibling("pipeline_config"),
+        _sibling("barcode_layout"),
+        _sibling("barcode_decoder"),
+        _sibling("fastq_inputs"),
+    )
+
+
+def hash_cell_umi(cell: str, umi: str) -> int:
+    """Stable 64-bit molecule hash under the PYTHONHASHSEED=0 rule.
+
+    The same formula the rRNA audit uses, so molecule counts stay comparable
+    with earlier runs of this census.
+    """
+    if not cell or not umi:
+        return 0
+    value = hash(f"{cell}\x1f{umi}") & ((1 << 64) - 1)
+    return value or 1
 
 
 def hash_cell(cell: str) -> int:
@@ -174,35 +205,73 @@ def project_molecules(fit: dict, observed_reads: float) -> float:
     return float(m_infinity * observed_reads / (observed_reads + k_reads))
 
 
-def _open_text(path: Path):
-    return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path, "rt")
-
-
-def count_command(args) -> None:
-    hash_cell_umi, prepare_corrector, read_fastq_record = _load_runtime()
-
-    if os.environ.get("PYTHONHASHSEED") != "0":
-        raise RuntimeError(
-            "PYTHONHASHSEED=0 is required: molecule identity is a salted string "
-            "hash and would otherwise differ between runs"
-        )
-    config_path = Path(args.config).resolve()
-    with open(config_path) as handle:
-        cfg = yaml.safe_load(handle)
-    manifest = pd.read_csv(args.fastq_manifest)
+def read_r2_manifest(path: Path) -> list[str]:
+    """The R2 paths of a FASTQ manifest, in manifest order."""
+    manifest = pd.read_csv(path)
+    if "r2_path" not in manifest.columns:
+        raise CountError(f"{path} (--fastq-manifest) has no r2_path column")
     r2_paths = [str(value) for value in manifest["r2_path"]]
+    if not r2_paths:
+        raise CountError(f"{path} (--fastq-manifest) lists no R2 file")
+    return r2_paths
 
-    contract, corrector, _probe, _bci, _calibration, _source = prepare_corrector(
-        cfg,
-        config_path,
-        args.library,
-        r2_paths,
-        contract_mode="runtime-kit",
-        sample_well_range=args.sample_wells,
-        calibration_start=args.calibration_start,
-        calibration_end=args.calibration_end,
+
+def calibration_profile(profile, calibration_start: int, calibration_end: int):
+    """The decoding profile with the calibration window set to the counted block.
+
+    The calibration covers records ``[calibration_start, calibration_end)`` of
+    the first R2 file (``barcode_decoder.read_calibration_sample`` reads only
+    that file); ``calibration_end`` 0 means "to the end of that file". The
+    head fallback is off, so a window past the end is reported as ``short``
+    rather than silently replaced by the head of the file.
+    """
+    if calibration_start < 0:
+        raise CountError(f"--calibration-start must be 0 or more; got {calibration_start}")
+    if calibration_end and calibration_end <= calibration_start:
+        raise CountError(
+            f"--calibration-end ({calibration_end}) must be 0 or greater than "
+            f"--calibration-start ({calibration_start})"
+        )
+    wanted = calibration_end - calibration_start if calibration_end else sys.maxsize
+    return dataclasses.replace(
+        profile,
+        calibration_first_record=int(calibration_start),
+        calibration_n_records=int(wanted),
+        calibration_fallback_head=False,
     )
 
+
+def build_decoder(cfg, config_path: Path, layout_library: str, r2_paths, calibration_start, calibration_end):
+    """Layout, profile, calibration and per-read decoder of one count run."""
+    pipeline_config, barcode_layout, barcode_decoder, _fastq_inputs = _load_runtime()
+    names = pipeline_config.library_names(pipeline_config.translate_legacy(cfg, config_path))
+    if layout_library not in names:
+        raise CountError(
+            f"{config_path}: library {layout_library!r} is not a libraries[].sublibrary_name "
+            f"of this config ({', '.join(names)}); pass --layout-library with the config "
+            "library whose barcode layout decodes these reads"
+        )
+    layout = barcode_layout.load_layout(cfg, str(config_path), layout_library, quiet=True)
+    profile = calibration_profile(
+        pipeline_config.decoder_profile(cfg, DECODER_ARM), calibration_start, calibration_end
+    )
+    sample = barcode_decoder.read_calibration_sample(list(r2_paths), layout, profile)
+    calibration = barcode_decoder.calibrate(sample, layout, profile)
+    decoder = barcode_decoder.make_decoder(layout, calibration, profile)
+    reader = barcode_decoder.BarcodeReadDecoder(layout, decoder, profile)
+    return layout, profile, calibration, reader
+
+
+def decode_molecules(layout, reader, r2_paths, *, record_start: int, record_limit: int, cdna_length: int):
+    """Stream R2 records and hash every accepted (cell, UMI) pair.
+
+    Returns ``(molecule_hashes, cell_hashes, observed, skipped, valid)``. A
+    read counts as barcode-valid when the decoder accepts it (``exact`` or
+    ``corrected``) and its Round-1 well is a sample well of the layout.
+    """
+    _pc, _bl, _bd, fastq_inputs = _load_runtime()
+    allowed = layout.allowed_round1_winds()
+    by_sequence = {rnd: layout.rounds[rnd].by_sequence for rnd in (1, 2, 3)}
     # array("Q") keeps eight bytes per entry instead of a boxed Python int,
     # which matters when a pilot subsample runs to millions of records.
     molecule_values = array.array("Q")
@@ -211,25 +280,57 @@ def count_command(args) -> None:
     skipped = 0
     valid = 0
     for path in r2_paths:
-        if args.record_limit and observed >= args.record_limit:
+        if record_limit and observed >= record_limit:
             break
-        with _open_text(Path(path)) as handle:
-            while True:
-                if args.record_limit and observed >= args.record_limit:
+        with contextlib.closing(fastq_inputs.open_fastq_records(str(path), binary=True)) as records:
+            for _header, sequence, quality in records:
+                if record_limit and observed >= record_limit:
                     break
-                record = read_fastq_record(handle)
-                if record is None:
-                    break
-                if skipped < args.record_start:
+                if skipped < record_start:
                     skipped += 1
                     continue
                 observed += 1
-                call = corrector.call(record.sequence)
-                if not call.valid or not call.umi:
+                result = reader.decode_read_bytes(cdna_length, sequence, quality)
+                if result.status not in ACCEPTED_DECODE_STATUSES:
                     continue
+                bc1, bc2, bc3 = result.decision.sequences
+                w1 = int(by_sequence[1][bc1].wind)
+                if w1 not in allowed:
+                    continue
+                cell = layout.cell_key(
+                    w1, int(by_sequence[2][bc2].wind), int(by_sequence[3][bc3].wind)
+                )
+                umi = result.umi.decode("ascii")
                 valid += 1
-                molecule_values.append(hash_cell_umi(call.cell, call.umi))
-                cell_values.append(hash_cell(call.cell))
+                molecule_values.append(hash_cell_umi(cell, umi))
+                cell_values.append(hash_cell(cell))
+    return molecule_values, cell_values, observed, skipped, valid
+
+
+def count_command(args) -> None:
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        raise RuntimeError(
+            "PYTHONHASHSEED=0 is required: molecule identity is a salted string "
+            "hash and would otherwise differ between runs"
+        )
+    pipeline_config = _load_runtime()[0]
+    config_path = Path(args.config).resolve()
+    cfg = pipeline_config.load_config(config_path)
+    r2_paths = read_r2_manifest(Path(args.fastq_manifest))
+    layout_library = args.layout_library or args.library
+    layout, profile, calibration, reader = build_decoder(
+        cfg, config_path, layout_library, r2_paths, args.calibration_start, args.calibration_end
+    )
+    # R1 is not read, so the cDNA-length gate cannot apply: pass a length that
+    # always clears it. The barcode-read gates (length, N) still apply.
+    molecule_values, cell_values, observed, skipped, valid = decode_molecules(
+        layout,
+        reader,
+        r2_paths,
+        record_start=args.record_start,
+        record_limit=args.record_limit,
+        cdna_length=int(profile.min_cdna_length),
+    )
     if not observed:
         raise ValueError(f"{args.library}: no R2 records were read")
     if args.record_start and skipped < args.record_start:
@@ -299,11 +400,15 @@ def count_command(args) -> None:
             else float("nan")
         ),
         "complexity_fit": fit,
-        "barcode_contract": {
-            "kit": contract.kit,
-            "chemistry": contract.chemistry,
-            "physical_sample_wells": len(contract.sample_wells),
-            "sample_well_range": args.sample_wells,
+        "barcode_decoding": {
+            "decoder": NATIVE_DECODER,
+            "layout_library": layout_library,
+            "whitelist_identity": layout.whitelist_identity,
+            "layout_identity": layout.layout_identity,
+            "sample_round1_wells": len(layout.allowed_round1_winds()),
+            "profile": profile.to_dict(),
+            "calibration": calibration.summary(),
+            "cdna_length_gate_applied": False,
         },
         "fastq_manifest": str(Path(args.fastq_manifest).resolve()),
         "raw_identifiers_or_sequences_published": False,
@@ -432,9 +537,40 @@ def build_umi_table(libraries: pd.DataFrame, umi_root: Path) -> pd.DataFrame:
                 "complexity_m_infinity": float(fit["m_infinity"]),
                 "complexity_k_reads": float(fit["k_reads"]),
                 "complexity_r_squared": float(fit["r_squared"]),
+                "barcode_decoder": str(
+                    (summary.get("barcode_decoding") or {}).get("decoder", LEGACY_DECODER)
+                ),
             }
         )
     return pd.DataFrame(rows)
+
+
+def decoding_sentence(umi: pd.DataFrame) -> str:
+    """The report's statement of how barcodes were decoded.
+
+    Every library of one comparison must come from the same decoder, else the
+    comparison would confound decoding with the platform.
+    """
+    decoders = sorted(set(umi["barcode_decoder"])) if "barcode_decoder" in umi else [LEGACY_DECODER]
+    if len(decoders) != 1:
+        raise ValueError(
+            "the UMI summaries were decoded by different barcode decoders "
+            f"({', '.join(decoders)}); recount every library with one decoder "
+            "before comparing (umi_summary.json barcode_decoding.decoder)"
+        )
+    if decoders[0] == NATIVE_DECODER:
+        return (
+            "Barcode decoding uses the pipeline's native decoder (the config "
+            "barcode layout, the GEX decoding profile and the parity "
+            "accept/reject rule) over the layout's sample wells for every "
+            "library on both platforms, so the decode is identical across the "
+            "comparison."
+        )
+    return (
+        "Barcode decoding uses the runtime Parse WT v3 contract over wells A1-B12 for\n"
+        "  every library on both platforms, so the decode is identical across the\n"
+        "  comparison."
+    )
 
 
 def matched_depth_table(
@@ -642,6 +778,7 @@ def render_report(
     projection_depth: int,
     control: dict | None,
 ) -> str:
+    decoding_sentence_text = decoding_sentence(umi)
     if control:
         control_sentence = (
             "Pilot libraries are counted from a bounded leading block of their "
@@ -958,9 +1095,7 @@ lowest-quality cycles of the barcode amplicon.
   at matched depth and so overstates the gain reported here. The effect is
   bounded by the pilot's measured saturation at that depth, a few percent.
 - {control_sentence}
-- Barcode decoding uses the runtime Parse WT v3 contract over wells A1-B12 for
-  every library on both platforms, so the decode is identical across the
-  comparison.
+- {decoding_sentence_text}
 - No cell barcodes, UMIs, read identifiers, or sequences are written to any
   durable product.
 """
@@ -1176,7 +1311,15 @@ def build_parser() -> argparse.ArgumentParser:
     count.add_argument("--library", required=True)
     count.add_argument("--fastq-manifest", required=True)
     count.add_argument("--output-dir", required=True)
-    count.add_argument("--sample-wells", default="A1-B12")
+    count.add_argument(
+        "--layout-library",
+        default=None,
+        help=(
+            "Config library (libraries[].sublibrary_name) whose barcode layout "
+            "decodes the reads; default --library. Sample wells come from that "
+            "layout (barcode_layout block, or the legacy splitpipe.sample_wells)."
+        ),
+    )
     count.add_argument("--platform", required=True)
     count.add_argument("--cohort", required=True)
     count.add_argument("--calibration-start", type=int, default=0)

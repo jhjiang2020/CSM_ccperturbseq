@@ -13,7 +13,7 @@ import pandas as pd
 import yaml
 from qc_grna_5prime_audit import exact_observation
 from qc_grna_spacer_lengths import StructureScanner
-from qc_grna_invalid_constructs import load_step4
+from qc_grna_invalid_constructs import umi_cluster_map
 
 
 def run(a):
@@ -91,7 +91,7 @@ def run(a):
             else:
                 exclusions[cell,target]['production_normal_or_unresolved']+=1
                 if short:exclusions[short]['production_target_conflict']+=1
-    cluster=load_step4()._directional_umi_cluster_map
+    cluster=umi_cluster_map
     rows=[];mols=[]
     for (cell,pos,g),raw in evidence.items():
         weights={u:sum(c[k] for k in ('normal_gRNA','normal_GEX','short_gRNA','short_GEX')) for u,c in raw.items()}

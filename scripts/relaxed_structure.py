@@ -17,7 +17,18 @@ except ModuleNotFoundError:
     from design_preflight import check_design
     from guide_design import compile_design, reverse_complement
 
+try:
+    import scripts.pipeline_config as pipeline_config
+except ModuleNotFoundError as _error:
+    if _error.name not in ('scripts', 'scripts.pipeline_config'):
+        raise
+    import pipeline_config
+
 COLUMNS = ['grna_seq_corrected', 'structure_correction']
+# The frozen policy records grna_matching.compat (B2C 4.2): the baseline
+# matcher's output decides the policy in auto mode, so a policy frozen under
+# one matcher rule set is refused under the other.
+COMPAT_KEY = 'grna_matching_compat'
 
 
 def active(config):
@@ -153,6 +164,7 @@ def build(config, reference, worker, initialize, baseline_processor, find_tso):
     policy = recovery.make_policy(contract, options, effective)
     policy.update(schema_version=2, design_contract=design, input_design_fingerprint=original['fingerprint'],
                   libraries=list(source_paths), dedicated_inputs=inputs)
+    policy[COMPAT_KEY] = matching_compat(config)
     policy['fingerprint'] = recovery.fingerprint({k: v for k, v in policy.items() if k != 'fingerprint'})
     policy['preflight'] = dict(status=status, libraries=reports, orientation=orientations,
                                note='One shared policy; every sublibrary must pass. Expression is never used for selection.')
@@ -171,6 +183,7 @@ def load(config, reference):
         raise ValueError('Invalid shared relaxed-structure policy fingerprint')
     if compile_design(reference, config)['fingerprint'] != policy['input_design_fingerprint']:
         raise ValueError('Shared relaxed-structure reference/settings changed; rerun shared preflight')
+    check_compat(policy, config, path)
     options = recovery.settings(config)
     if {k: v for k, v in options.items() if k != 'resolved_contract'} != policy['requested']:
         raise ValueError('Relaxed-structure parameters changed; rerun shared preflight')
@@ -186,6 +199,26 @@ def load(config, reference):
     design['resolved_orientation'] = {int(k): v for k, v in policy['design_contract']['resolved_orientation'].items()}
     policy['design_contract'] = design
     return policy
+
+
+def matching_compat(config):
+    """`grna_matching.compat` of the config (None or 'v2_1'), validated."""
+    return pipeline_config.guide_options(config)['grna_matching_compat']
+
+
+def check_compat(policy, config, path=None):
+    """Refuse a policy frozen under another `grna_matching.compat` value."""
+    where = path or policy_path(config)
+    if COMPAT_KEY not in policy:
+        raise ValueError(
+            f'Shared relaxed-structure policy {where} does not record grna_matching.compat '
+            '(made before v3); rerun Step 3 --preflight-only across all sublibraries')
+    configured = matching_compat(config)
+    if policy[COMPAT_KEY] != configured:
+        raise ValueError(
+            f'Shared relaxed-structure policy {where} was frozen under grna_matching.compat '
+            f'{policy[COMPAT_KEY]!r}, but the config has {configured!r}; rerun Step 3 '
+            '--preflight-only across all sublibraries, or restore the config value')
 
 
 def attach(worker, policy, config, reference, output, library):

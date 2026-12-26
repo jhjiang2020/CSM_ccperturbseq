@@ -33,6 +33,9 @@ FILTER_MANIFEST_SCHEMA = 4
 HARMONIZED_MANIFEST_SCHEMA = 2
 ALIGNMENT_STATS_CONTRACT_SCHEMA = 1
 SURVIVOR_TRIM_POLICY = "full_tso_endpoint_then_parse_exact_17mer"
+# Native Step 1a (DESIGN.md sections 6.8 and 7.2).
+NATIVE_RUN_DEFINITION = "run_definition.json"
+STAR_ALIGNMENT_RECORD = "star_alignment.json"
 
 
 def open_text(path: Path):
@@ -699,8 +702,9 @@ def register_fresh_harmonized_bam(source_bam, output_dir, filter_manifest,
     expected = (sandbox / "process" / "barcode_headAligned_sorted.bam").resolve()
     if source != expected:
         raise ValueError(
-            f"fresh BAM must use the split-pipe sorted-BAM contract: {expected}"
+            f"fresh BAM must use the Step 1a sorted-BAM contract: {expected}"
         )
+    alignment_record = _native_alignment_record(source, sandbox / "process")
     with filter_path.open() as handle:
         filter_payload = json.load(handle)
     if filter_payload.get("complete") is not True:
@@ -759,8 +763,64 @@ def register_fresh_harmonized_bam(source_bam, output_dir, filter_manifest,
         ),
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if alignment_record is not None:
+        payload["alignment_record"] = str(alignment_record)
+        payload["alignment_record_sha256"] = _sha256(alignment_record)
     atomic_json(manifest_path, payload)
     return payload, manifest_path
+
+
+def _native_alignment_record(source: Path, process: Path) -> Optional[Path]:
+    """For a native Step 1a directory, the STAR driver's record of ``source``.
+
+    A native library (``process/run_definition.json``) registers only a BAM
+    that ``scripts/gex_star.py`` sorted, verified and passed through check B6:
+    ``process/star_alignment.json`` must have status ``ok`` and name this BAM
+    with its current size. Parse-made directories have no such record.
+    """
+    if not (process / NATIVE_RUN_DEFINITION).exists():
+        return None
+    record_path = process / STAR_ALIGNMENT_RECORD
+    if not record_path.is_file():
+        raise ValueError(
+            f"{record_path} is missing: run the STAR driver (scripts/gex_star.py) before "
+            "--register-fresh"
+        )
+    record = json.loads(record_path.read_text())
+    if record.get("status") != "ok":
+        raise ValueError(
+            f"{record_path} has status {record.get('status')!r}: the alignment failed "
+            "check B6 and its BAM is not registered"
+        )
+    sorted_bam = record.get("sorted_bam") or {}
+    if sorted_bam.get("file") != source.name or sorted_bam.get("size_bytes") != source.stat().st_size:
+        raise ValueError(
+            f"{source} is not the BAM recorded in {record_path} "
+            f"(recorded {sorted_bam.get('file')!r}, {sorted_bam.get('size_bytes')!r} bytes)"
+        )
+    return record_path
+
+
+def reject_existing_alignment_config(config_path) -> None:
+    """``gex_decontamination.existing_alignment.enabled`` is not a native route (DESIGN.md 7.8).
+
+    The sandbox filter below stays for reading and reproducing old (v1.4-v2.1)
+    sandboxes; a config that asks the pipeline for this route is refused.
+    """
+    import yaml
+
+    path = Path(config_path).expanduser()
+    with path.open() as handle:
+        config = yaml.safe_load(handle) or {}
+    decontamination = config.get("gex_decontamination") or {}
+    existing = decontamination.get("existing_alignment") if isinstance(decontamination, dict) else None
+    if isinstance(existing, dict) and existing.get("enabled", False):
+        raise ValueError(
+            f"{path}: config key gex_decontamination.existing_alignment.enabled is true: the "
+            "existing-alignment sandbox route needs a Parse-made source alignment and the "
+            "v2.1 checkout; the native pipeline runs only the fresh route "
+            "(docs/MIGRATING_TO_V3.md)"
+        )
 
 
 def filter_existing_bam(source_bam, output_dir, evidence: PositiveEvidence,
@@ -914,6 +974,11 @@ def main():
         "--library", help="Sublibrary label (inferred from --filter-manifest when available)"
     )
     parser.add_argument(
+        "--config",
+        help=("Pipeline config; refused when gex_decontamination.existing_alignment.enabled "
+              "is true (not a native route)"),
+    )
+    parser.add_argument(
         "--source-pre-align-stats",
         help=(
             "Historical process/pre_align_stats.csv. When supplied, install a "
@@ -923,6 +988,8 @@ def main():
     args = parser.parse_args()
 
     try:
+        if args.config:
+            reject_existing_alignment_config(args.config)
         if args.register_fresh:
             if not args.filter_manifest:
                 raise ValueError("--register-fresh requires --filter-manifest")

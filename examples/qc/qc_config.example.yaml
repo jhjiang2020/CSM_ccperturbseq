@@ -104,5 +104,6 @@ recombination:
 qc_processing:
   # Max reads to process per library (0 = all)
   max_reads: 0
-  # Number of parallel workers
-  n_workers: 8
+  # Read by Q1 only (scripts/qc_q1_guideseq.py, which takes its workers from
+  # --n-workers; see qc_config_guideseq.example.yaml). Q2-Q4 have no worker
+  # setting and no --n-workers flag.

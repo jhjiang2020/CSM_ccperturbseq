@@ -44,11 +44,14 @@ if [[ "${CSM_VALIDATE_ONLY:-false}" != true ]]; then
 fi
 "${CSM_PRODUCTION_PREFIX}/bin/python" -m pip check > "${CSM_PUBLICATION_DIR}/production-pip-check.txt"
 "${CSM_TOOLS_PREFIX}/bin/python" -m pip check > "${CSM_PUBLICATION_DIR}/tools-pip-check.txt"
-export PYTHONPATH="${CSM_PROJECT_DIR}/tests:${CSM_PROJECT_DIR}"
+export PYTHONPATH="${CSM_PROJECT_DIR}"
 export CSM_TEST_KALLISTO="${CSM_TOOLS_PREFIX}/bin/kallisto"
 export CSM_TEST_BUSTOOLS="${CSM_TOOLS_PREFIX}/bin/bustools"
+# Dotted targets from the project root (DESIGN.md section 14 rule 20). The
+# native STAR driver test replaces the retired Parse wrapper test.
 "${CSM_PRODUCTION_PREFIX}/bin/python" -m unittest \
-    test_kallisto_backend test_kallisto_optimization test_splitpipe_gex_wrapper test_uger_resources -v \
+    tests.test_kallisto_backend tests.test_kallisto_optimization tests.test_gex_star \
+    tests.test_uger_resources -v \
     > "${CSM_PUBLICATION_DIR}/runtime-tests.log" 2>&1
 "${CSM_CONDA_EXE}" list --prefix "${CSM_TOOLS_PREFIX}" --explicit \
     > "${CSM_TOOLS_PREFIX}/conda-explicit.txt"

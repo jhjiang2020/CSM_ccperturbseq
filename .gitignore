@@ -15,3 +15,8 @@ tmp/
 # Superseded workflows, snapshots and run-specific configuration stay local.
 /archive/
 /qc_config*.yaml
+references/barcode_sets/stock/
+tests/fixtures/barcode_v3/legacy_process/barcode_data.csv
+
+# macOS sidecar files written on the network mount
+._*

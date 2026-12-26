@@ -672,10 +672,10 @@ def load_yaml(path: Path) -> MutableMapping[str, object]:
 def extract_command(args: argparse.Namespace) -> None:
     try:
         import pysam
-        import splitpipe  # noqa: F401
     except ImportError as exc:
         raise RuntimeError(
-            "extract requires the production splitpipe runtime with pysam"
+            "extract requires pysam; run it in the pipeline environment "
+            "(environment.conda_env of the base config)"
         ) from exc
 
     from qc_config_loader import load_qc_config

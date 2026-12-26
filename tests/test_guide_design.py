@@ -23,6 +23,12 @@ from scripts.gex_grna_filter import settings_from_config
 from scripts.qc_config_loader import load_guideseq_config
 
 
+# Step 3's main() requires edlib. Where edlib is missing (the workstation),
+# the Step 3 commands of these tests run with its test-only bypass.
+if importlib.util.find_spec('edlib') is None:
+    os.environ.setdefault('CSM_STEP3_TEST_WITHOUT_EDLIB', '1')
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -304,7 +310,7 @@ class DesignWorkflowTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.config = configuration()
 
-    def write_reads(self, table, reverse=False, per_unit=120):
+    def write_reads(self, table, reverse=False, per_unit=120, cell='A1_B1_C1'):
         path = self.root / 'barcodes.tsv.gz'
         with gzip.open(path, 'wt') as handle:
             writer = csv.writer(handle, delimiter='\t')
@@ -312,8 +318,19 @@ class DesignWorkflowTest(unittest.TestCase):
             for row in table.to_dict('records'):
                 for index in range(per_unit):
                     ibar = reverse_complement(row['ibar_seq']) if reverse else row['ibar_seq']
-                    writer.writerow([f"r{row['position']}_{index}", 'A1_B1_C1', '1_1_1', 'ACGTACGT', sequence(row, self.config, ibar=ibar)])
+                    writer.writerow([f"r{row['position']}_{index}", cell, '1_1_1', 'ACGTACGT', sequence(row, self.config, ibar=ibar)])
         return path
+
+    def with_layout(self):
+        """A barcode_layout block for Step 4, which takes the per-cell sample
+        from the layout (DESIGN.md section 9); libraries lose sample_name."""
+        self.config['paths']['barcode_set_dirs'] = [str(ROOT / 'references/barcode_sets/custom')]
+        self.config['barcode_layout'] = {
+            'schema': 1, 'read_structure': 'v3', 'round1': {'sets': ['csm-B-R1-rank2']},
+            'round2': {'sets': ['csm-B-L-rank2']}, 'round3': {'sets': ['csm-B-L-rank3']},
+            'samples': {'sample': 'A1:H12'}}
+        for library in self.config['libraries']:
+            library.pop('sample_name', None)
 
     def test_pilot_discovers_lengths_orientation_and_zero_ibar(self):
         table = reference('')
@@ -454,9 +471,10 @@ class DesignWorkflowTest(unittest.TestCase):
         table = reference('')
         ref_path = self.root / 'reference.csv'
         table.to_csv(ref_path, index=False)
-        reads = self.write_reads(table, per_unit=3)
+        reads = self.write_reads(table, per_unit=3, cell='01_01_01')
         output = self.root / 'output'
         self.config['paths'] = {'grna_reference': str(ref_path), 'output_dir': str(output)}
+        self.with_layout()
         path = self.root / 'config.yaml'
         path.write_text(yaml.safe_dump(self.config))
         environment = {**os.environ, 'MPLCONFIGDIR': '/tmp/csm-design-mpl', 'XDG_CACHE_HOME': '/tmp/csm-design-cache'}
@@ -465,8 +483,20 @@ class DesignWorkflowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = pd.read_csv(output / 'grna_assignment/grna_cell_assignment.csv')
         self.assertEqual(calls.iloc[0]['detection_status'], 'complete')
-        molecules = pd.read_csv(output / 'grna_assignment/grna_umi_counts.csv.gz')
+        molecules = pd.read_csv(output / 'grna_assignment/grna_umi_counts.csv.gz', keep_default_na=False)
         self.assertEqual(molecules['umi_count'].sum(), 2)
+        self.assertEqual(set(molecules['sample_name']), {'sample'})
+        # Design-aware guide record (B2C 4.3-4.5): both groups, one complete construct.
+        guides = pd.read_csv(output / 'grna_assignment/grna_cell_guides.tsv.gz', sep='\t', keep_default_na=False)
+        self.assertEqual(set(guides['status']), {'complete'})
+        self.assertEqual(len(guides), 2)
+        constructs = pd.read_csv(output / 'grna_assignment/grna_cell_constructs.tsv.gz', sep='\t', keep_default_na=False)
+        self.assertEqual(list(constructs['grna_construct_class']), ['single'])
+        record = output / 'grna_assignment/grna_dedicated.record.json'
+        self.assertEqual(STEP4.grna_io.verify_step_record(record), [])
+        body = json.loads(record.read_text())['body']
+        self.assertEqual(body['settings']['detection']['mode'], 'design_aware')
+        self.assertIsNone(body['settings']['compat'])
         self.config['grna_matching']['max_lev_dist'] = 2
         path.write_text(yaml.safe_dump(self.config))
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/04_assign_grna_to_cells.py'), '--config', str(path)], capture_output=True, text=True, env=environment)
