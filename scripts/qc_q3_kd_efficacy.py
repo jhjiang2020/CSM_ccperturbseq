@@ -1063,9 +1063,11 @@ def compute_kd_metrics(adata, guide_groups, ctrl_barcodes, sample_label, min_cel
 
 
 
-def plot_de_heatmap(result_df, save_path, title_suffix='', 
+def plot_de_heatmap(result_df, save_path=None, title_suffix='',
                     row_key="guide_name", col_key="test_mode", color_key="log2FC", 
-                    split_by="sample", annotation_key=["cpm_kd", "pvalue", "n_kd_cells"]):
+                    split_by="sample", annotation_key=["cpm_kd", "pvalue", "n_kd_cells"],
+                    pval_key=None, hide_ns=True,
+                    figsize=None, show=False):
     """
     Generic DE heatmap plotting function.
     
@@ -1118,6 +1120,12 @@ def plot_de_heatmap(result_df, save_path, title_suffix='',
                         index=row_key, columns=col_key, values=k, aggfunc='mean'
                     )
         
+        pval_pivot = None
+        if pval_key and pval_key in sample_df.columns:
+            pval_pivot = sample_df.pivot_table(
+                index=row_key, columns=col_key, values=pval_key, aggfunc='mean'
+            )
+
         if pivot_color.empty or np.all(np.isnan(pivot_color.values)):
             continue
 
@@ -1138,7 +1146,8 @@ def plot_de_heatmap(result_df, save_path, title_suffix='',
 
         n_rows, n_cols = pivot_color.shape
         row_height = 1.0 + 0.35 * len(annotation_key) if annotation_key else 1.2
-        fig, ax = plt.subplots(figsize=(max(8, n_cols * 1.5), max(4, n_rows * row_height)))
+        fig_w, fig_h = figsize or (max(8, n_cols * 1.5), max(4, n_rows * row_height))
+        fig, ax = plt.subplots(figsize=(fig_w, fig_h))
 
         im = ax.imshow(pivot_color.values, aspect='auto', cmap='RdBu_r', vmin=-3, vmax=3)
 
@@ -1166,25 +1175,49 @@ def plot_de_heatmap(result_df, save_path, title_suffix='',
                 text_color = 'white' if abs(val) > max_abs_val * 0.5 else 'black'
 
                 # Format annotation
-                annot_text = f"{color_key}: {val:.2f}"
-                for k in annotation_key:
-                    if k in annots:
-                        v = annots[k].values[i, j]
-                        if not np.isnan(v):
-                            if k == 'pvalue':
-                                annot_text += f"\n{k}: {v:.1e}"
-                            elif 'n_' in k or (isinstance(v, (int, float, np.number)) and float(v).is_integer()):
-                                annot_text += f"\n{k}: {int(v)}"
-                            else:
-                                annot_text += f"\n{k}: {v:.1f}"
+                annot_parts = []
+                if annotation_key and color_key in annotation_key:
+                    annot_parts.append(f"{color_key}: {val:.2f}")
 
-                ax.text(j, i, annot_text, ha='center', va='center', color=text_color, fontsize=font_size)
+                if annotation_key:
+                    for k in annotation_key:
+                        if k == color_key:
+                            continue
+                        if k in annots:
+                            v = annots[k].values[i, j]
+                            if not np.isnan(v):
+                                if k == 'pvalue' or 'pval' in k:
+                                    annot_parts.append(f"{k}: {v:.1e}")
+                                elif 'n_' in k or (isinstance(v, (int, float, np.number)) and float(v).is_integer()):
+                                    annot_parts.append(f"{k}: {int(v)}")
+                                else:
+                                    annot_parts.append(f"{k}: {v:.1f}")
+
+                if pval_pivot is not None:
+                    p = pval_pivot.values[i, j]
+                    if not np.isnan(p):
+                        if p <= 0.001: sig = "***"
+                        elif p <= 0.01: sig = "**"
+                        elif p <= 0.05: sig = "*"
+                        elif p <= 0.1: sig = "o"
+                        else: sig = "ns"
+
+                        if not (sig == "ns" and hide_ns):
+                            annot_parts.append(sig)
+
+                annot_text = "\n".join(annot_parts)
+                if annot_text:
+                    ax.text(j, i, annot_text, ha='center', va='center', color=text_color, fontsize=font_size)
 
         plt.tight_layout()
-        out_path = save_path.replace('.png', f'{suffix}.png')
-        fig.savefig(out_path, dpi=150, bbox_inches='tight')
-        plt.close(fig)
-        print(f"    Saved generic heatmap: {out_path}")
+        if save_path:
+            out_path = save_path.replace('.png', f'{suffix}.png')
+            fig.savefig(out_path, dpi=150, bbox_inches='tight')
+            print(f"    Saved generic heatmap: {out_path}")
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
 
 
 
@@ -1464,7 +1497,8 @@ def compare_expression(
 
     Returns:
         DataFrame with columns: readout_gene, log2FC, pvalue, cohens_d,
-        n_test, n_ctrl, cpm_test, cpm_ctrl, test_label, ctrl_label
+        n_test, n_ctrl, cpm_test, cpm_ctrl, pct_nonzero_test, pct_nonzero_ctrl,
+        test_label, ctrl_label
     """
     results = []
 
@@ -1482,7 +1516,8 @@ def compare_expression(
                 'readout_gene': gene, 'log2FC': np.nan, 'pvalue': np.nan,
                 'cohens_d': np.nan, 'n_test': len(test_expr),
                 'n_ctrl': len(ctrl_expr), 'cpm_test': np.nan,
-                'cpm_ctrl': np.nan, 'test_label': test_label,
+                'cpm_ctrl': np.nan, 'pct_nonzero_test': np.nan,
+                'pct_nonzero_ctrl': np.nan, 'test_label': test_label,
                 'ctrl_label': ctrl_label,
             })
             continue
@@ -1493,6 +1528,8 @@ def compare_expression(
         lfc = float(np.log2((mean_test + pseudo) / (mean_ctrl + pseudo)))
         cpm_test = float(np.mean(np.expm1(test_expr) * 100))
         cpm_ctrl = float(np.mean(np.expm1(ctrl_expr) * 100))
+        pct_nonzero_test = float(np.mean(test_expr > 0) * 100)
+        pct_nonzero_ctrl = float(np.mean(ctrl_expr > 0) * 100)
 
         try:
             _, pval = stats.mannwhitneyu(test_expr, ctrl_expr, alternative='two-sided')
@@ -1505,7 +1542,8 @@ def compare_expression(
             'readout_gene': gene, 'log2FC': lfc, 'pvalue': pval,
             'cohens_d': d, 'n_test': len(test_expr),
             'n_ctrl': len(ctrl_expr), 'cpm_test': cpm_test,
-            'cpm_ctrl': cpm_ctrl, 'test_label': test_label,
+            'cpm_ctrl': cpm_ctrl, 'pct_nonzero_test': pct_nonzero_test,
+            'pct_nonzero_ctrl': pct_nonzero_ctrl, 'test_label': test_label,
             'ctrl_label': ctrl_label,
         })
 
@@ -1793,6 +1831,513 @@ def compute_custom_combo_de(adata, cell_df, target_combos, readout_genes,
 
 
 
+# ============================================================================
+# Genetic Interaction Violin Plot
+# ============================================================================
+
+def plot_interaction_violin(
+    adata, cell_df,
+    gene_a, gene_b,
+    readout_genes=None,
+    split_by="sample",
+    comparisons=None,
+    show_pval=True,
+    hide_ns=False,
+    title=None,
+    save_path=None,
+    show=True,
+    figsize=None,
+    palette=None,
+):
+    """Visualize genetic interaction effects across 4 perturbation groups.
+
+    For a gene combo A_B, plots side-by-side violins for the four groups:
+      ctrl_ctrl, A_ctrl, ctrl_B, A_B
+    with pairwise statistical brackets between selected comparisons.
+
+    Args:
+        adata: AnnData (normalized, log1p CP10k).
+        cell_df: DataFrame of classified cells (e.g. perfect singlets). Must
+            have 'target_combo' column; index must be cell barcodes matching
+            adata.obs.index.
+        gene_a: Name of gene A (e.g. 'CCM2').
+        gene_b: Name of gene B (e.g. 'MEF2C').
+        readout_genes: List of gene names to plot. If None, defaults to
+            [gene_a, gene_b].
+        split_by: Column in cell_df to split into separate figure panels
+            (e.g. 'sample' for per-condition plots). Set to None to pool
+            all cells into a single plot.
+        comparisons: List of (group_i, group_j) index pairs (0-indexed,
+            matching group_order: [ctrl_ctrl, A_ctrl, ctrl_B, A_B]) to draw
+            stat brackets for. Use "all" to include all 6 pairwise
+            combinations. Defaults to the three biologically meaningful
+            comparisons:
+              (0, 1): ctrl_ctrl vs A_ctrl  — single KD effect of A
+              (0, 2): ctrl_ctrl vs ctrl_B  — single KD effect of B
+              (1, 3): A_ctrl vs A_B        — effect of adding B on top of A
+              (2, 3): ctrl_B vs A_B        — effect of adding A on top of B
+        show_pval: If True, annotate brackets with p-values.
+        hide_ns: If True, suppress brackets for non-significant comparisons
+            (p >= 0.05). Stats are still computed and returned in the
+            output DataFrame; only the visual bracket is hidden.
+        title: Optional suptitle. Auto-generated if None.
+        save_path: Optional file path to save (without extension for split
+            plots, suffix is appended automatically).
+        show: If True, call plt.show(); otherwise plt.close().
+        figsize: Optional (width, height) tuple per figure.
+        palette: Optional list of 4 colors for the 4 violin groups.
+
+    Returns:
+        DataFrame with columns: readout_gene, group, comparison, log2FC,
+        pvalue, cohens_d, n_test, n_ctrl, sample (if split_by is set).
+    """
+    import seaborn as sns
+
+    if readout_genes is None:
+        readout_genes = [gene_a, gene_b]
+
+    # Define the 4 groups and their expected target_combo names
+    combo_ctrl = 'ctrl_ctrl'
+    combo_a    = f'{gene_a}_ctrl'
+    combo_b    = f'ctrl_{gene_b}'
+    combo_ab   = f'{gene_a}_{gene_b}'
+
+    group_order = [combo_ctrl, combo_a, combo_b, combo_ab]
+    group_labels = ['ctrl_ctrl', f'{gene_a}_ctrl', f'ctrl_{gene_b}', f'{gene_a}_{gene_b}']
+
+    if palette is None:
+        palette = ['#b0bec5', '#42a5f5', '#66bb6a', '#ef5350']
+
+    if comparisons == 'all':
+        from itertools import combinations
+        comparisons = list(combinations(range(len(group_order)), 2))
+    elif comparisons is None:
+        comparisons = [(0, 1), (0, 2), (1, 3), (2, 3)]
+
+    # Split data
+    if split_by and split_by in cell_df.columns:
+        splits = sorted(cell_df[split_by].dropna().unique())
+    else:
+        splits = [None]
+
+    all_stats = []
+
+    for split_val in splits:
+        if split_val is not None:
+            sub_df = cell_df[cell_df[split_by] == split_val]
+        else:
+            sub_df = cell_df
+
+        # Gather barcodes per group
+        group_bcs = {}
+        for combo in group_order:
+            bcs = sub_df[sub_df['target_combo'] == combo].index.tolist()
+            group_bcs[combo] = list(set(bcs).intersection(adata.obs.index))
+
+        # Skip this split if the baseline group is empty
+        if len(group_bcs[combo_ctrl]) < 3:
+            print(f"    Skipping split '{split_val}': <3 ctrl_ctrl cells.")
+            continue
+
+        n_genes = len(readout_genes)
+        fig_w, fig_h = figsize or (max(5, n_genes * 3.5), 5)
+        fig, axes = plt.subplots(1, n_genes, figsize=(fig_w, fig_h), squeeze=False)
+        axes = axes.flatten()
+
+        for gi, gene in enumerate(readout_genes):
+            ax = axes[gi]
+            resolved = _resolve_gene_name(gene, adata.var_names)
+            if resolved is None:
+                ax.set_title(f"{gene}\n(not found)", fontsize=9)
+                ax.set_visible(False)
+                continue
+
+            # Extract expression per group
+            expr_per_group = {}
+            for combo in group_order:
+                expr_per_group[combo] = _extract_expr(adata, group_bcs[combo], resolved)
+
+            # Build long-form DataFrame for seaborn
+            frames = []
+            for combo, label in zip(group_order, group_labels):
+                e = expr_per_group[combo]
+                if len(e) > 0:
+                    frames.append(pd.DataFrame({
+                        'Expression': e,
+                        'Group': label,
+                    }))
+
+            if not frames:
+                ax.set_visible(False)
+                continue
+
+            plot_data = pd.concat(frames, ignore_index=True)
+            plot_data['Group'] = pd.Categorical(
+                plot_data['Group'], categories=group_labels, ordered=True
+            )
+
+            sns.violinplot(
+                data=plot_data, x='Group', y='Expression', ax=ax,
+                order=group_labels,
+                palette=palette[:len(group_labels)],
+                inner='box', cut=0, linewidth=0.8,
+            )
+            ax.set_title(gene, fontsize=11, fontweight='bold')
+            ax.set_xlabel('')
+            ax.set_ylabel('log(CP10K+1)' if gi == 0 else '')
+            ax.tick_params(axis='x', rotation=40, labelsize=8)
+
+            # Compute pairwise stats and draw brackets
+            if show_pval and comparisons:
+                y_max = plot_data['Expression'].max()
+                if y_max == 0:
+                    y_max = 1.0
+                bracket_h = y_max * 0.04
+                y_cursor = y_max + bracket_h * 2
+
+                for (idx_a, idx_b) in comparisons:
+                    if idx_a >= len(group_order) or idx_b >= len(group_order):
+                        continue
+                    expr_left = expr_per_group[group_order[idx_a]]
+                    expr_right = expr_per_group[group_order[idx_b]]
+
+                    if len(expr_left) < 3 or len(expr_right) < 3:
+                        continue
+
+                    try:
+                        _, pval = stats.mannwhitneyu(
+                            expr_left, expr_right, alternative='two-sided'
+                        )
+                    except ValueError:
+                        pval = np.nan
+
+                    d = cohens_d(expr_right, expr_left)
+                    pseudo = 0.01
+                    mean_l = float(np.mean(expr_left))
+                    mean_r = float(np.mean(expr_right))
+                    lfc = float(np.log2((mean_r + pseudo) / (mean_l + pseudo)))
+
+                    all_stats.append({
+                        'readout_gene': gene,
+                        'comparison': f'{group_labels[idx_a]} vs {group_labels[idx_b]}',
+                        'group_test': group_labels[idx_b],
+                        'group_ctrl': group_labels[idx_a],
+                        'log2FC': lfc,
+                        'pvalue': pval,
+                        'cohens_d': d,
+                        'n_test': len(expr_right),
+                        'n_ctrl': len(expr_left),
+                        **(({'sample': split_val} if split_val is not None else {})),
+                    })
+
+                    # Draw bracket (skip if hide_ns and not significant)
+                    is_sig = (not np.isnan(pval)) and pval < 0.05
+                    if hide_ns and not is_sig:
+                        continue
+
+                    ax.plot(
+                        [idx_a, idx_a, idx_b, idx_b],
+                        [y_cursor - bracket_h, y_cursor, y_cursor, y_cursor - bracket_h],
+                        lw=1.0, c='black',
+                    )
+                    if not np.isnan(pval):
+                        ax.text(
+                            (idx_a + idx_b) / 2, y_cursor + bracket_h * 0.3,
+                            _format_pval(pval),
+                            ha='center', va='bottom', fontsize=7,
+                        )
+
+                    y_cursor += bracket_h * 5  # stack brackets vertically
+
+                ax.set_ylim(top=y_cursor + bracket_h * 2)
+
+        split_label = f' — {split_val}' if split_val is not None else ''
+        auto_title = title or f'Interaction: {gene_a} \u00d7 {gene_b}'
+        fig.suptitle(f'{auto_title}{split_label}',
+                     fontsize=13, fontweight='bold', y=1.02)
+        plt.tight_layout()
+
+        if save_path:
+            suffix = f"_{str(split_val).lower().replace(' ', '_')}" if split_val else ''
+            out = save_path.replace('.png', f'{suffix}.png') if '.png' in save_path else f"{save_path}{suffix}.png"
+            fig.savefig(out, dpi=150, bbox_inches='tight')
+            print(f"    Saved interaction violin: {out}")
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    return pd.DataFrame(all_stats)
+
+
+# ============================================================================
+# General-Purpose Multi-Combo Violin Plot
+# ============================================================================
+
+def plot_combo_violin(
+    adata, cell_df,
+    combos,
+    readout_genes,
+    reference=None,
+    comparisons=None,
+    split_by="sample",
+    show_pval=True,
+    hide_ns=False,
+    title=None,
+    save_path=None,
+    show=True,
+    figsize=None,
+    palette=None,
+):
+    """Violin plots comparing expression across an arbitrary set of combos.
+
+    A flexible, general-purpose function for visualizing expression of one or
+    more readout genes across any number of target_combo groups, with optional
+    pairwise statistical brackets.
+
+    Two modes for specifying comparisons:
+      1. **Reference mode** (default): provide ``reference`` (a combo name or
+         its index in ``combos``).  Brackets are drawn from the reference to
+         every other combo.
+      2. **Explicit mode**: provide ``comparisons`` as a list of ``(i, j)``
+         index pairs into ``combos``.  ``reference`` is ignored.
+
+    Args:
+        adata: AnnData (normalized, log1p CP10k).
+        cell_df: DataFrame of classified cells.  Must have 'target_combo'
+            column; index = cell barcodes matching adata.obs.index.
+        combos: Ordered list of target_combo strings to plot (left-to-right).
+            Example: ['ctrl_ctrl', 'CCM2_ctrl', 'ctrl_MEF2C', 'CCM2_MEF2C'].
+        readout_genes: List of gene names to plot (one subplot per gene).
+        reference: The reference/control combo for pairwise comparisons.
+            Can be a string (must be in ``combos``) or an int index into
+            ``combos``.  Defaults to the first element of ``combos``.
+            Ignored when ``comparisons`` is provided.
+        comparisons: Optional list of ``(i, j)`` index pairs into ``combos``
+            for custom pairwise brackets.  Overrides ``reference`` when set.
+            Use ``"all"`` for every pairwise combination.
+        split_by: Column in cell_df to split into separate figures (e.g.
+            'sample').  Set to None to pool all cells.
+        show_pval: If True, annotate brackets with p-values.
+        hide_ns: If True, suppress brackets for non-significant comparisons
+            (p >= 0.05).  Stats are still returned in the output DataFrame.
+        title: Optional suptitle.  Auto-generated if None.
+        save_path: Optional file path to save figures.
+        show: If True, call plt.show(); otherwise plt.close().
+        figsize: Optional (width, height) tuple.
+        palette: Optional list of colors (one per combo).
+
+    Returns:
+        DataFrame with columns: readout_gene, comparison, group_test,
+        group_ctrl, log2FC, pvalue, cohens_d, n_test, n_ctrl, and
+        optionally 'sample' if split_by is set.
+
+    Examples:
+        # Reference mode — compare everything to ctrl_ctrl
+        stats = plot_combo_violin(
+            adata, cell_df,
+            combos=['ctrl_ctrl', 'CCM2_ctrl', 'ctrl_MEF2C', 'CCM2_MEF2C'],
+            readout_genes=['CCM2', 'MEF2C'],
+            reference='ctrl_ctrl',
+            show=True,
+        )
+
+        # Explicit mode — only specific pairs
+        stats = plot_combo_violin(
+            adata, cell_df,
+            combos=['ctrl_ctrl', 'CCM2_ctrl', 'ctrl_MEF2C', 'CCM2_MEF2C'],
+            readout_genes=['CCM2'],
+            comparisons=[(0, 1), (1, 3)],
+            show=True,
+        )
+
+        # All pairwise
+        stats = plot_combo_violin(
+            adata, cell_df,
+            combos=['ctrl_ctrl', 'CCM2_ctrl', 'CCM2_MEF2C'],
+            readout_genes=['CCM2'],
+            comparisons='all',
+            hide_ns=True,
+            show=True,
+        )
+    """
+    import seaborn as sns
+
+    n_combos = len(combos)
+    n_genes = len(readout_genes)
+
+    # ── Resolve comparisons ──────────────────────────────────────────────
+    if comparisons == 'all':
+        from itertools import combinations as _combs
+        comparisons = list(_combs(range(n_combos), 2))
+    elif comparisons is not None:
+        pass  # use as-is
+    else:
+        # Reference mode
+        if reference is None:
+            ref_idx = 0
+        elif isinstance(reference, int):
+            ref_idx = reference
+        else:
+            if reference not in combos:
+                raise ValueError(
+                    f"reference '{reference}' not found in combos list: {combos}"
+                )
+            ref_idx = combos.index(reference)
+        comparisons = [(ref_idx, j) for j in range(n_combos) if j != ref_idx]
+
+    # ── Default palette ──────────────────────────────────────────────────
+    if palette is None:
+        _default = [
+            '#b0bec5', '#42a5f5', '#66bb6a', '#ef5350',
+            '#ab47bc', '#ff7043', '#26c6da', '#d4e157',
+            '#8d6e63', '#78909c', '#ec407a', '#5c6bc0',
+        ]
+        palette = (_default * ((n_combos // len(_default)) + 1))[:n_combos]
+
+    # ── Split logic ──────────────────────────────────────────────────────
+    if split_by and split_by in cell_df.columns:
+        splits = sorted(cell_df[split_by].dropna().unique())
+    else:
+        splits = [None]
+
+    all_stats = []
+
+    for split_val in splits:
+        sub_df = cell_df if split_val is None else cell_df[cell_df[split_by] == split_val]
+
+        # Gather barcodes per combo
+        group_bcs = {}
+        for combo in combos:
+            bcs = sub_df[sub_df['target_combo'] == combo].index.tolist()
+            group_bcs[combo] = list(set(bcs).intersection(adata.obs.index))
+
+        fig_w, fig_h = figsize or (max(5, n_genes * max(3, n_combos * 0.9)), 5)
+        fig, axes = plt.subplots(1, n_genes, figsize=(fig_w, fig_h), squeeze=False)
+        axes = axes.flatten()
+
+        for gi, gene in enumerate(readout_genes):
+            ax = axes[gi]
+            resolved = _resolve_gene_name(gene, adata.var_names)
+            if resolved is None:
+                ax.set_title(f"{gene}\n(not found)", fontsize=9)
+                ax.set_visible(False)
+                continue
+
+            # Extract expression per combo
+            expr_by_combo = {}
+            for combo in combos:
+                expr_by_combo[combo] = _extract_expr(adata, group_bcs[combo], resolved)
+
+            # Build long-form DataFrame
+            frames = []
+            for combo in combos:
+                e = expr_by_combo[combo]
+                if len(e) > 0:
+                    frames.append(pd.DataFrame({'Expression': e, 'Group': combo}))
+
+            if not frames:
+                ax.set_visible(False)
+                continue
+
+            plot_data = pd.concat(frames, ignore_index=True)
+            plot_data['Group'] = pd.Categorical(
+                plot_data['Group'], categories=combos, ordered=True
+            )
+
+            sns.violinplot(
+                data=plot_data, x='Group', y='Expression', ax=ax,
+                order=combos,
+                palette=palette[:n_combos],
+                inner='box', cut=0, linewidth=0.8,
+            )
+            ax.set_title(gene, fontsize=11, fontweight='bold')
+            ax.set_xlabel('')
+            ax.set_ylabel('log(CP10K+1)' if gi == 0 else '')
+            ax.tick_params(axis='x', rotation=45, labelsize=7 if n_combos > 5 else 8)
+
+            # ── Pairwise stats & brackets ────────────────────────────────
+            if show_pval and comparisons:
+                y_max = plot_data['Expression'].max()
+                if y_max == 0:
+                    y_max = 1.0
+                bracket_h = y_max * 0.04
+                y_cursor = y_max + bracket_h * 2
+
+                for (idx_a, idx_b) in comparisons:
+                    if idx_a >= n_combos or idx_b >= n_combos:
+                        continue
+                    expr_left = expr_by_combo[combos[idx_a]]
+                    expr_right = expr_by_combo[combos[idx_b]]
+
+                    if len(expr_left) < 3 or len(expr_right) < 3:
+                        continue
+
+                    try:
+                        _, pval = stats.mannwhitneyu(
+                            expr_left, expr_right, alternative='two-sided'
+                        )
+                    except ValueError:
+                        pval = np.nan
+
+                    d = cohens_d(expr_right, expr_left)
+                    pseudo = 0.01
+                    mean_l = float(np.mean(expr_left))
+                    mean_r = float(np.mean(expr_right))
+                    lfc = float(np.log2((mean_r + pseudo) / (mean_l + pseudo)))
+
+                    all_stats.append({
+                        'readout_gene': gene,
+                        'comparison': f'{combos[idx_a]} vs {combos[idx_b]}',
+                        'group_test': combos[idx_b],
+                        'group_ctrl': combos[idx_a],
+                        'log2FC': lfc,
+                        'pvalue': pval,
+                        'cohens_d': d,
+                        'n_test': len(expr_right),
+                        'n_ctrl': len(expr_left),
+                        **(({'sample': split_val} if split_val is not None else {})),
+                    })
+
+                    # Draw bracket (skip if hide_ns and not significant)
+                    is_sig = (not np.isnan(pval)) and pval < 0.05
+                    if hide_ns and not is_sig:
+                        continue
+
+                    ax.plot(
+                        [idx_a, idx_a, idx_b, idx_b],
+                        [y_cursor - bracket_h, y_cursor, y_cursor, y_cursor - bracket_h],
+                        lw=1.0, c='black',
+                    )
+                    if not np.isnan(pval):
+                        ax.text(
+                            (idx_a + idx_b) / 2, y_cursor + bracket_h * 0.3,
+                            _format_pval(pval),
+                            ha='center', va='bottom', fontsize=7,
+                        )
+
+                    y_cursor += bracket_h * 5
+                ax.set_ylim(top=y_cursor + bracket_h * 2)
+
+        split_label = f' \u2014 {split_val}' if split_val is not None else ''
+        auto_title = title or 'Expression Comparison'
+        fig.suptitle(f'{auto_title}{split_label}',
+                     fontsize=13, fontweight='bold', y=1.02)
+        plt.tight_layout()
+
+        if save_path:
+            suffix = f"_{str(split_val).lower().replace(' ', '_')}" if split_val else ''
+            out = save_path.replace('.png', f'{suffix}.png') if '.png' in save_path else f"{save_path}{suffix}.png"
+            fig.savefig(out, dpi=150, bbox_inches='tight')
+            print(f"    Saved combo violin: {out}")
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    return pd.DataFrame(all_stats)
+
+
 # NOTE: estimate_background_noise has been moved to qc_q2_recombination.py
 # Import it from there if needed:
 #   from scripts.qc_q2_recombination import estimate_background_noise
@@ -1866,6 +2411,8 @@ def classify_inferred_sources(adata, assignment_df, umi_df, method="percentile",
     # Heuristically define expected position of each observed read
     sub_umi['grna_pos'] = np.where(sub_umi['grna_name'].str.contains('_A_', na=False), 1,
                              np.where(sub_umi['grna_name'].str.contains('_B_', na=False), 2, np.nan))
+    if 'guide_unit_id' in sub_umi.columns:
+        sub_umi['grna_pos'] = pd.to_numeric(sub_umi['position'], errors='coerce')
 
     cell_to_sample = adata.obs['sample'].to_dict()
     inf_singlets['sample'] = inf_singlets['bc_wells'].map(cell_to_sample)

@@ -1,0 +1,24 @@
+analysis_name: "THP_1_sublib11"
+
+environment:
+  conda_prefix: "/home/unix/jjiahao/my-conda/"
+  conda_env: "splitpipe"
+
+paths:
+  project_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq"
+  fastq_dir: "/medpop/rgupta/FROM_BROAD_SEQ_CORE/260616_SL-EXB_0857_A23TVCCLT4/WALKUP-20560_0470677036_2026-06-16--15-00-05/fastq"
+  splitpipe_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/ParseBiosciences-Pipeline.1.6.4"
+  genome_dir: "/medpop/rgupta/Jiahao/reference_genome/parse_refdata-gex-GRCh38-2024-A/"
+  output_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output"
+  log_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/THP_1_sublib11/rrna_barcode_diagnostic/logs"
+
+splitpipe:
+  kit: "WT_mega"
+  chemistry: "v3"
+  sample_wells: "A1-H12"
+
+libraries:
+  - sublibrary_name: "THP_1_sublib11"
+    gex_prefix: "0470677036_GEX_11"
+    sample_name: "THP_1"
+

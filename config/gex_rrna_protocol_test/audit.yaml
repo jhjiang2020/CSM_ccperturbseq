@@ -1,0 +1,66 @@
+# Audit configuration for the August 2026 GEX rRNA-depletion protocol test.
+#
+# Eight libraries from MiSeq run 260806_M00622_0002_000000000-GY7KW, sequenced
+# 150 / I10 / I10 / 150. The read geometry matches the teloHAEC pilot exactly
+# (R1 150 nt cDNA, R2 150 nt covering the 58-nt Parse technical amplicon), so the
+# rRNA definitions and the audit depth are identical to that pilot and the
+# headline fractions are read-length matched to it.
+#
+# Barcode contract: Parse WT v3, Round-1 wells A1-B12, resolved at runtime from
+# the split-pipe kit definition (there is no Step 1a run for these libraries).
+
+analysis_name: "gex_rrna_protocol_test"
+
+environment:
+  conda_prefix: "/home/unix/jjiahao/my-conda/"
+  conda_env: "splitpipe"
+
+paths:
+  project_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq"
+  # Populated by submit/submit_gex_bcl2fastq.sh. The audit itself is driven by
+  # the explicit per-sample FASTQ manifests, not by a glob over this directory.
+  fastq_dir: "/medpop/rgupta/Jiahao/TIMI/GEX_rRNA/fastq/260806_M00622_0002_000000000-GY7KW"
+  splitpipe_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/ParseBiosciences-Pipeline.1.6.4"
+  # Full GRCh38 index, required by the STAR multimap-reconciliation pass.
+  genome_dir: "/medpop/rgupta/Jiahao/reference_genome/parse_refdata-gex-GRCh38-2024-A/"
+  output_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output"
+  log_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/logs"
+
+splitpipe:
+  kit: "WT"
+  chemistry: "v3"
+  sample_wells: "A1-B12"
+
+# Two condition arms (C, T) x four levels (5, 10, 20, 50).
+libraries:
+  - sublibrary_name: "GEX_5C"
+    gex_prefix: "GEX_5C"
+    sample_name: "C"
+  - sublibrary_name: "GEX_10C"
+    gex_prefix: "GEX_10C"
+    sample_name: "C"
+  - sublibrary_name: "GEX_20C"
+    gex_prefix: "GEX_20C"
+    sample_name: "C"
+  - sublibrary_name: "GEX_50C"
+    gex_prefix: "GEX_50C"
+    sample_name: "C"
+  - sublibrary_name: "GEX_5T"
+    gex_prefix: "GEX_5T"
+    sample_name: "T"
+  - sublibrary_name: "GEX_10T"
+    gex_prefix: "GEX_10T"
+    sample_name: "T"
+  - sublibrary_name: "GEX_20T"
+    gex_prefix: "GEX_20T"
+    sample_name: "T"
+  - sublibrary_name: "GEX_50T"
+    gex_prefix: "GEX_50T"
+    sample_name: "T"
+
+# The pinned rRNA reference is reused from the pilot audit and is never rebuilt.
+rrna_barcode_diagnostic:
+  source_fasta: "/medpop/rgupta/Jiahao/reference_genome/refdata-gex-GRCh38-2024-A/fasta/genome.fa"
+  reference_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/reference"
+  output_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test"
+  scratch_dir: "/broad/hptmp/jj/gex_rrna_protocol_test"

@@ -36,7 +36,8 @@ paths:
   fastq_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/fastq"
   # Path to the split-pipe installation
   splitpipe_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/ParseBiosciences-Pipeline.1.6.4"
-  # STAR genome reference directory (pre-built via split-pipe --mode mkref)
+  # Reference prepared separately with split-pipe --mode mkref: canonical gene
+  # metadata for both backends, plus the alignment index used by STAR.
   genome_dir: "/medpop/rgupta/Jiahao/reference_genome/parse_refdata-gex-GRCh38-2024-A/"
   # Output root directory for all pipeline results
   output_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output"
@@ -344,6 +345,14 @@ guide_assignment:
 
 # --- Barcode Extraction ---
 barcode_extraction:
+  # Step 1a's persisted barcode table/run definition are canonical. Step 2
+  # restricts a compatible runtime superset to that contract, and aborts before
+  # reading FASTQs if any canonical sequence/mapping or runtime metadata differs.
+  require_step1a_contract: true
+  step1a_process_template: "{output_dir}/gex_{library}/process"
+  # Restrict corrected round-1 barcodes to the wells actually assigned in the
+  # Step 1a run (A1-B12, 24 wells, for this pilot).
+  enforce_step1a_bc1_namespace: true
   # Maximum edit distance for Parse barcode correction (per round).
   # Default from split-pipe: 1
   bc_max_edit_dist: 1
@@ -356,6 +365,18 @@ barcode_extraction:
   # Maximum number of reads to process (0 = all reads).
   # Useful for testing with a small subset.
   max_reads: 0
+
+# --- Full-raw GEX rRNA/barcode diagnostic ---
+# The durable directory contains only the versioned reference and compact
+# aggregate products. Multi-GB STAR/BAM and read-serial joins are written to
+# /broad/hptmp/jj by the UGER worker and removed after validation.
+rrna_barcode_diagnostic:
+  source_fasta: "/medpop/rgupta/Jiahao/reference_genome/refdata-gex-GRCh38-2024-A/fasta/genome.fa"
+  gencode_v44_gtf: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/reference/sources/gencode.v44.primary_assembly.annotation.gtf.gz"
+  reference_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/reference"
+  output_dir: "/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic"
+  scratch_dir: "/broad/hptmp/jj"
+  valid_r2_sample_modulus: 200
 
 # --- Output ---
 output:

@@ -24,6 +24,19 @@ from pathlib import Path
 
 import yaml
 
+try:
+    from scripts.barcode_contract import (
+        apply_step1a_contract_to_bcinfo,
+        enforce_bc1_namespace,
+        load_step1a_contract,
+    )
+except ImportError:
+    from barcode_contract import (
+        apply_step1a_contract_to_bcinfo,
+        enforce_bc1_namespace,
+        load_step1a_contract,
+    )
+
 
 def load_config(config_path):
     """Load and return the YAML configuration."""
@@ -164,7 +177,7 @@ def process_grna_library(
     fq1_path, fq2_path, fout,
     bcinfo, bcutils_mod, cy_utils_mod,
     bc_max_edist=1, min_r1_len=20, min_r2_len=50,
-    max_reads=0,
+    max_reads=0, allowed_bc1_winds=None,
 ):
     """Process a single gRNA library: extract cell barcodes from R2, keep R1.
 
@@ -249,12 +262,17 @@ def process_grna_library(
             stats['reads_no_bc'] += 1
             continue
 
-        stats['reads_valid_barcode'] += 1
-
         # Build cell identifier (same format as split-pipe)
         w1 = bc1_seq_to_windzp[bc1]
         w2 = bc2_seq_to_windzp[bc2]
         w3 = bc3_seq_to_windzp[bc3]
+        if allowed_bc1_winds is not None and not enforce_bc1_namespace(
+            w1, allowed_bc1_winds
+        ):
+            stats['reads_outside_bc1_namespace'] += 1
+            continue
+
+        stats['reads_valid_barcode'] += 1
         bc_wells = f"{w1}_{w2}_{w3}"
 
         i1 = bc1_seq_to_bci[bc1]
@@ -292,7 +310,8 @@ def main():
     )
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    config_path = Path(args.config).resolve()
+    cfg = load_config(config_path)
 
     # Override max_reads if specified on command line
     max_reads = args.max_reads if args.max_reads > 0 else cfg['barcode_extraction']['max_reads']
@@ -322,10 +341,10 @@ def main():
     print(f"Using chemistry {chemistry}, amplicon sequence: {amp_seq}")
     print(f"Barcode rounds: {bc_rlist}")
 
-    # Initialize BCInfo directly
+    # Resolve the barcode data root. A fresh BCInfo is created per sublibrary so
+    # each Step-1a contract is validated against the same configured runtime
+    # before any library-specific calibration state is fitted.
     bc_path = os.path.join(splitpipe_dir, 'splitpipe', 'barcodes')
-    bcinfo = BCInfo(bc_rlist, path=bc_path, amp_seq=amp_seq)
-    print(f"BCInfo initialized: {bcinfo}")
 
     # Need to calculate perfect BC counts for correction
     # This requires reading the R2 FASTQs first to get barcode frequency
@@ -360,6 +379,37 @@ def main():
     for lib in libraries:
         lib_name = lib['sublibrary_name']
         grna_prefix = lib['grna_prefix']
+        bcinfo = BCInfo(bc_rlist, path=bc_path, amp_seq=amp_seq)
+        print(f"BCInfo initialized for {lib_name}: {bcinfo}")
+        gate_cfg = cfg.get('barcode_extraction', {})
+        require_contract = bool(gate_cfg.get('require_step1a_contract', True))
+        enforce_namespace = bool(
+            gate_cfg.get('enforce_step1a_bc1_namespace', True)
+        )
+        allowed_bc1_winds = None
+        if require_contract:
+            contract = load_step1a_contract(
+                cfg, config_path, lib_name, amp_seq
+            )
+            parity = apply_step1a_contract_to_bcinfo(
+                contract,
+                bcinfo,
+                bcutils_mod,
+                kit,
+                chem_int,
+            )
+            parity_dir = Path(output_dir) / 'grna_barcodes'
+            parity_dir.mkdir(parents=True, exist_ok=True)
+            parity.to_csv(
+                parity_dir / f"{lib_name}_barcode_contract_parity.csv",
+                index=False,
+            )
+            if enforce_namespace:
+                allowed_bc1_winds = contract.allowed_bc1_winds
+            print(
+                f"  Step-1a barcode contract passed for {lib_name}: "
+                f"{len(contract.allowed_bc1_winds)} allowed BC1 winds"
+            )
 
         print(f"\n--- Processing gRNA library: {lib_name} (prefix: {grna_prefix}) ---")
 
@@ -402,6 +452,7 @@ def main():
                     min_r1_len=min_r1_len,
                     min_r2_len=min_r2_len,
                     max_reads=reads_left,
+                    allowed_bc1_winds=allowed_bc1_winds,
                 )
                 lib_stats.update(stats)
                 if max_reads > 0:
@@ -423,6 +474,7 @@ def main():
         print(f"    Too short:       {lib_stats.get('reads_too_short', 0):>12,}")
         print(f"    Ambiguous BC:    {lib_stats.get('reads_ambig_bc', 0):>12,}")
         print(f"    No BC match:     {lib_stats.get('reads_no_bc', 0):>12,}")
+        print(f"    Outside BC1 NS:  {lib_stats.get('reads_outside_bc1_namespace', 0):>12,}")
         print(f"    BC edit dist 0:  {lib_stats.get('bc_edit_dist_0', 0):>12,}")
         print(f"    BC edit dist 1:  {lib_stats.get('bc_edit_dist_1', 0):>12,}")
         print(f"    Output: {output_path}")

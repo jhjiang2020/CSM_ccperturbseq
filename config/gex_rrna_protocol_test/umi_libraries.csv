@@ -1,0 +1,13 @@
+library,platform,cohort,arm,audit_dir,fastq_manifest,record_start,record_limit
+GEX_5C,MiSeq,protocol_test,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_5C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_5C.csv,0,0
+GEX_10C,MiSeq,protocol_test,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_10C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_10C.csv,0,0
+GEX_20C,MiSeq,protocol_test,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_20C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_20C.csv,0,0
+GEX_50C,MiSeq,protocol_test,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_50C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_50C.csv,0,0
+GEX_5T,MiSeq,protocol_test,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_5T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_5T.csv,0,0
+GEX_10T,MiSeq,protocol_test,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_10T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_10T.csv,0,0
+GEX_20T,MiSeq,protocol_test,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_20T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_20T.csv,0,0
+GEX_50T,MiSeq,protocol_test,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/gex_rrna_protocol_test/GEX_50T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests/GEX_50T.csv,0,0
+C1,NovaSeq,pilot_4_sublib,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/C1,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests_pilot/C1.csv,0,1000000
+C2,NovaSeq,pilot_4_sublib,C,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/C2,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests_pilot/C2.csv,0,1000000
+T1,NovaSeq,pilot_4_sublib,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/T1,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests_pilot/T1.csv,0,1000000
+T2,NovaSeq,pilot_4_sublib,T,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/output/pilot_4_sublib_audit/rrna_barcode_diagnostic/T2,/medpop/rgupta/Jiahao/TIMI/CSM_ccperturbseq/config/gex_rrna_protocol_test/manifests_pilot/T2.csv,0,1000000

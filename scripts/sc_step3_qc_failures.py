@@ -65,6 +65,78 @@ def hamming_distance(s1, s2):
     return d + abs(len(s1) - len(s2))
 
 
+def replay_extraction_pass(
+    r1_seq,
+    tso_seq,
+    stem1,
+    stem2,
+    grna_lengths,
+    ibar_length,
+    anchor_max_mm=2,
+    tso_threshold=3,
+):
+    """Replay the production Step-3 structural extraction decision.
+
+    This deliberately returns only pass/fail plus compact structural metadata,
+    so callers can aggregate failure evidence without retaining sequences or
+    read identifiers.
+    """
+    if not HAS_EDLIB:
+        return {
+            "passed": False,
+            "tso_end": -1,
+            "tso_edit_dist": -1,
+            "stem_edit_dist": -1,
+            "failure_stage": "edlib_unavailable",
+        }
+
+    target = r1_seq[:50]
+    alignment = edlib.align(
+        tso_seq, target, mode="HW", k=tso_threshold, task="locations"
+    )
+    if alignment["editDistance"] < 0 or not alignment["locations"]:
+        return {
+            "passed": False,
+            "tso_end": -1,
+            "tso_edit_dist": -1,
+            "stem_edit_dist": -1,
+            "failure_stage": "tso",
+        }
+
+    tso_end = alignment["locations"][0][1] + 1
+    tso_dist = alignment["editDistance"]
+    best_stem_dist = -1
+    for grna_len in sorted(grna_lengths, reverse=True):
+        grna_end = tso_end + grna_len
+        stem_end = grna_end + len(stem1)
+        ibar_end = stem_end + ibar_length
+        if ibar_end > len(r1_seq):
+            continue
+        stem_obs = r1_seq[grna_end:stem_end]
+        stem_dist = min(
+            hamming_distance(stem_obs, stem1),
+            hamming_distance(stem_obs, stem2),
+        )
+        if best_stem_dist < 0 or stem_dist < best_stem_dist:
+            best_stem_dist = stem_dist
+        if stem_dist <= anchor_max_mm:
+            return {
+                "passed": True,
+                "tso_end": tso_end,
+                "tso_edit_dist": tso_dist,
+                "stem_edit_dist": stem_dist,
+                "failure_stage": "",
+            }
+
+    return {
+        "passed": False,
+        "tso_end": tso_end,
+        "tso_edit_dist": tso_dist,
+        "stem_edit_dist": best_stem_dist,
+        "failure_stage": "stem_or_truncation",
+    }
+
+
 def check_sequence_quality(seq):
     """Assess sequence quality metrics."""
     n_count = seq.count('N')
@@ -289,34 +361,17 @@ def main():
         total += 1
         r1_seq = row['r1_seq']
 
-        # Quick extraction check (reproduce Step 3 logic)
-        tso_end, tso_dist = (-1, -1)
-        if HAS_EDLIB:
-            target = r1_seq[:50]
-            result = edlib.align(tso_seq, target, mode="HW", k=tso_threshold, task="locations")
-            if result['editDistance'] >= 0 and result['locations']:
-                tso_end = result['locations'][0][1] + 1
-                tso_dist = result['editDistance']
-
-        extracted = False
-        if tso_end >= 0:
-            for grna_len in sorted(grna_lengths, reverse=True):
-                grna_end = tso_end + grna_len
-                stem_end = grna_end + len(stem1)
-                ibar_end = stem_end + ibar_length
-
-                if ibar_end > len(r1_seq):
-                    continue
-
-                stem_obs = r1_seq[grna_end:stem_end]
-                mm1 = hamming_distance(stem_obs, stem1)
-                mm2 = hamming_distance(stem_obs, stem2)
-
-                if mm1 <= anchor_max_mm or mm2 <= anchor_max_mm:
-                    extracted = True
-                    break
-
-        if extracted:
+        replay = replay_extraction_pass(
+            r1_seq,
+            tso_seq,
+            stem1,
+            stem2,
+            grna_lengths,
+            ibar_length,
+            anchor_max_mm=anchor_max_mm,
+            tso_threshold=tso_threshold,
+        )
+        if replay["passed"]:
             passed_reads += 1
         else:
             failed_reads.append(r1_seq)
